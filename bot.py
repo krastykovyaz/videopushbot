@@ -357,6 +357,12 @@ def _dedup_commit(item_set: set, item: str, save_fn: Callable[[], None]) -> Call
 processed_arxiv_ids = _load_processed_arxiv()  # persists across restarts
 
 AUTOMOTIVE_CATEGORY = "Auto Detail"
+# A vertical teaser of the episode goes to the VK community as a clip, with the
+# link to the full video in its description. Only for these categories, RU only.
+VK_SHORTS_ENABLED = os.getenv("VK_SHORTS_ENABLED", "1") != "0"
+VK_SHORTS_DAILY_CAP = int(os.getenv("VK_SHORTS_DAILY_CAP", "2"))
+VK_SHORTS_CATEGORIES = {AUTOMOTIVE_CATEGORY}
+VK_SHORT_TIMEOUT_SECONDS = 15 * 60
 job_category: dict[str, str] = {}      # base_job_id (timestamp) → classified category
 # base_job_id → description text lifted straight from an arxiv channel post,
 # used instead of a fresh Gemini-generated one when the job came from there.
@@ -1276,6 +1282,11 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
         except Exception:
             log.exception(f"Публикация {base_job_id}:{job.lang} упала")
 
+        try:
+            await _publish_vk_short(job, base_job_id, category)
+        except Exception:
+            log.exception(f"VK-шорт {base_job_id} упал (основное видео не затронуто)")
+
         if _fully_published(base_job_id, job.lang):
             _remove_published_content(job.job_dir)
         else:
@@ -1289,6 +1300,53 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
             job_langs_left[base_job_id] = left
         else:
             _untrack_job(base_job_id)
+
+
+def _short_description(title: str, full_urls: list[str], category: str) -> str:
+    links = "\n".join(full_urls)
+    return append_footer(f"{title}\n\n▶ Полный выпуск:\n{links}", "ru", category)
+
+
+async def _publish_vk_short(job: "Job", base_job_id: str, category: str):
+    """Makes the vertical teaser of a just-published RU episode and posts it to
+    the VK community. Needs the full video's VK link (that is what the teaser
+    points to); never raises into the publishing flow."""
+    if not (VK_SHORTS_ENABLED and vk_uploader and job.lang == "ru" and category in VK_SHORTS_CATEGORIES):
+        return
+    entry = last_result.get(f"{base_job_id}:ru")
+    owner_id = config_ru2.CONFIG["vk"]["channels"].get(category)
+    if not entry or not owner_id or entry.get("short"):
+        return
+    if not (entry.get("vk") and entry["vk"].get("success")):
+        log.info(f"VK-шорт {base_job_id}: полного видео в VK ещё нет — ссылаться не на что, пропускаю")
+        return
+    if _publishes_today("vk_short") >= VK_SHORTS_DAILY_CAP:
+        log.info(f"VK-шорт {base_job_id}: дневной лимит шортов ({VK_SHORTS_DAILY_CAP}) достигнут, пропускаю")
+        return
+    try:
+        script = json.loads((job.job_dir / "script.json").read_text(encoding="utf-8"))
+    except Exception as e:
+        log.warning(f"VK-шорт {base_job_id}: нет скрипта эпизода ({e}), пропускаю")
+        return
+
+    from pipeline.shorts import make_short
+    made = await asyncio.wait_for(asyncio.to_thread(make_short, script, job.job_dir, "ru"),
+                                  timeout=VK_SHORT_TIMEOUT_SECONDS)
+    if not made:
+        log.warning(f"VK-шорт {base_job_id}: не удалось сделать видео, пропускаю")
+        return
+    urls = [entry["vk"]["url"]] + ([entry["youtube"]["url"]] if entry.get("youtube") and entry["youtube"].get("success") else [])
+    description = _short_description(made["title"], urls, category)
+    result = await asyncio.wait_for(asyncio.to_thread(
+        vk_uploader.upload_short, str(made["video_path"]), made["title"], description, owner_id=owner_id),
+        timeout=VK_SHORT_TIMEOUT_SECONDS)
+    entry["short"] = result
+    if result.get("success"):
+        _record_publish("vk_short")
+        kind = "клип" if result.get("kind") == "clip" else "видео (клип не принят VK)"
+        await client.send_message(job.chat_id, f"🎞 VK-шорт ({kind}, {made['seconds']:.0f} с): {result['url']}")
+    else:
+        log.warning(f"VK-шорт {base_job_id}: загрузка не удалась: {result.get('error')}")
 
 
 async def _flush_one_deferred(entry: dict):

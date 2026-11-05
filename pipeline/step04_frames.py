@@ -151,13 +151,14 @@ def _rounded(im: Image.Image, radius: int) -> Image.Image:
 
 
 # ── Область визуала ──────────────────────────────────────────────────────────
-def _backdrop(img: Image.Image) -> Image.Image:
+def _backdrop(img: Image.Image, size: tuple[int, int] | None = None) -> Image.Image:
     """Blurred, darkened copy of the picture filling the visual area."""
+    vis_w, vis_h = size or (VIS_W, VIS_H)
     iw, ih = img.size
-    cover = max(VIS_W / iw, VIS_H / ih)
+    cover = max(vis_w / iw, vis_h / ih)
     back = img.resize((int(iw * cover) + 1, int(ih * cover) + 1), Image.BILINEAR)
-    left, top = (back.width - VIS_W) // 2, (back.height - VIS_H) // 2
-    back = back.crop((left, top, left + VIS_W, top + VIS_H)).filter(ImageFilter.GaussianBlur(30))
+    left, top = (back.width - vis_w) // 2, (back.height - vis_h) // 2
+    back = back.crop((left, top, left + vis_w, top + vis_h)).filter(ImageFilter.GaussianBlur(30))
     return Image.eval(back, lambda v: int(v * 0.4))
 
 
@@ -203,27 +204,28 @@ class _Camera:
     tours along its long side so details appear while the hosts talk about them;
     a text page scrolls from top to bottom at a readable size."""
 
-    def __init__(self, path: str, kind: str):
+    def __init__(self, path: str, kind: str, size: tuple[int, int] | None = None):
         self.kind = kind
+        self.vis_w, self.vis_h = size or (VIS_W, VIS_H)       # the 16:9 area, or e.g. a vertical short's
         self.src = Image.open(path).convert("RGB")
         self.box = _content_box(self.src)
-        self.backdrop = _backdrop(self.src)
+        self.backdrop = _backdrop(self.src, (self.vis_w, self.vis_h))
 
     def view_rect(self, k: int, n: int) -> tuple[float, float, float, float, float]:
         """(x0, y0, x1, y1, scale) of the view in source pixels for window k of n."""
         bx0, by0, bx1, by1 = self.box
         cw, ch = bx1 - bx0, by1 - by0
         if self.kind == "page":
-            scale = min(VIS_W / cw * 0.98, PAGE_MAX_SCALE)
-            vw, vh = VIS_W / scale, VIS_H / scale
+            scale = min(self.vis_w / cw * 0.98, PAGE_MAX_SCALE)
+            vw, vh = self.vis_w / scale, self.vis_h / scale
             t = k / (n - 1) if n > 1 else 0.0
             cx = _clamp_center((bx0 + bx1) / 2, vw, bx0, bx1)
             cy = _clamp_center(by0 + vh / 2 + max(0.0, ch - vh) * t, vh, by0, by1)
         else:
-            fit = min(VIS_W / cw, VIS_H / ch)
+            fit = min(self.vis_w / cw, self.vis_h / ch)
             zoom = 1.0 if (k == 0 or n == 1) else ZOOM_MAX
             scale = fit * zoom
-            vw, vh = VIS_W / scale, VIS_H / scale
+            vw, vh = self.vis_w / scale, self.vis_h / scale
             cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
             if zoom > 1.0:
                 steps = n - 1

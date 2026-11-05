@@ -173,3 +173,22 @@ def test_automotive_videos_link_their_own_telegram_channel():
     assert "https://t.me/arxivpaper" in append_footer("текст", "ru", "AI Paper Review")
     assert "https://t.me/arxivpaper" in append_footer("текст", "ru")            # no category: unchanged
     assert "https://t.me/arxivpaper" in append_footer("text", "en", "Auto Detail")   # EN never carries auto content
+
+
+def test_video_is_cut_at_the_exact_length_of_the_frames(tmp_path, monkeypatch):
+    from pipeline import step05_video
+    frames = []
+    for n in range(2):
+        p = tmp_path / f"f{n}.png"
+        p.write_bytes(b"x")
+        frames.append({"path": str(p), "duration_ms": 2000 + n * 1000})
+    timeline = [{"seg_id": 0, "duration_ms": 5000, "frames": frames}]
+    (tmp_path / "final_audio.mp3").write_bytes(b"a")
+    cmds = []
+    monkeypatch.setattr(step05_video.subprocess, "run",
+                        lambda cmd, **k: cmds.append(cmd) or type("R", (), {"returncode": 0, "stderr": ""})())
+    (tmp_path / "output_video.mp4").write_bytes(b"v")
+    step05_video.build_video(tmp_path, timeline, tmp_path)
+    cmd = cmds[0]
+    assert cmd[cmd.index("-t") + 1] == "5.300"             # 2 s + 3 s + the 0.3 s pause after the reply
+    assert "scale=1920:1080" in cmd[cmd.index("-vf") + 1]
