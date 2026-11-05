@@ -39,6 +39,7 @@ deferred_publishes.json
 checker_last_run.json
 handled_messages.json
 pending_jobs.json
+published_urls.json
 processed_videos/
 *.tmp
 

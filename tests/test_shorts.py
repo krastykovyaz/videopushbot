@@ -255,3 +255,28 @@ def test_a_video_published_later_from_the_deferred_queue_still_gets_its_short(bo
     monkeypatch.setattr(bot_mod.job_queue, "is_idle", lambda: True)
     asyncio.run(bot_mod._flush_one_deferred(entry))
     assert len(uploader.calls) == 1 and "https://vk.com/video-5_1" in uploader.calls[0][2]
+
+
+def test_vk_clip_with_an_unexpected_reply_falls_back_with_a_clear_reason(tmp_path, monkeypatch, caplog):
+    import logging
+    from common import vk_uploader
+    up = vk_uploader.VKUploader("t")
+    f = tmp_path / "s.mp4"
+    f.write_bytes(b"x" * 10)
+    monkeypatch.setattr(up, "_api", lambda m, p: {"something": "else"})
+    monkeypatch.setattr(up, "upload_video", lambda *a, **k: {"success": True, "url": "https://vk.com/video-1_2"})
+    with caplog.at_level(logging.INFO):
+        res = up.upload_short(str(f), "T", "D", owner_id=-5)
+    assert res["kind"] == "video" and "no upload_url/video_id" in caplog.text and "['something']" in caplog.text
+
+
+def test_vk_clip_upload_that_answers_with_an_error_body_falls_back(tmp_path, monkeypatch):
+    from common import vk_uploader
+    up = vk_uploader.VKUploader("t")
+    f = tmp_path / "s.mp4"
+    f.write_bytes(b"x" * 10)
+    monkeypatch.setattr(up, "_api", lambda m, p: {"upload_url": "https://u/x", "owner_id": -5, "video_id": 7})
+    monkeypatch.setattr(vk_uploader.requests, "post",
+                        lambda url, **k: type("R", (), {"status_code": 200, "text": '{"error": "bad file"}'})())
+    monkeypatch.setattr(up, "upload_video", lambda *a, **k: {"success": True, "url": "https://vk.com/video-1_3"})
+    assert up.upload_short(str(f), "T", "D", owner_id=-5)["kind"] == "video"

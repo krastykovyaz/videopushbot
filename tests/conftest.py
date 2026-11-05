@@ -68,3 +68,25 @@ def make_job(workspace: Path, job: str, langs=("ru",), webpage=True) -> Path:
     else:
         (jd / "input.pdf").write_bytes(b"%PDF")
     return jd
+
+
+@pytest.fixture
+def handler_bot(bot_mod, tmp_path, monkeypatch):
+    """(bot module, recorded calls, run(bot, event), event class) for handler tests."""
+    import asyncio
+    from test_handler import _Event
+    monkeypatch.setattr(bot_mod, "HANDLED_MESSAGES_FILE", tmp_path / "handled.json")
+    monkeypatch.setattr(bot_mod, "handled_messages", [])
+    monkeypatch.setattr(bot_mod, "WORKSPACE", tmp_path / "ws")
+    calls = {"process": [], "downloads": []}
+    async def download(document, file):
+        Path(file).write_bytes(b"data")
+        calls["downloads"].append(Path(file).name)
+    async def process(chat_id, user_id, pdf_path, job_dir, **k):
+        calls["process"].append(Path(pdf_path))
+    monkeypatch.setattr(bot_mod.client, "download_media", download)
+    monkeypatch.setattr(bot_mod, "process_pdf", process)
+    def run(bot, event):
+        asyncio.run(bot.handle_message(event))
+        return event
+    return bot_mod, calls, run, _Event

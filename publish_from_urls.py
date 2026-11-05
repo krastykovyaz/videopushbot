@@ -8,9 +8,13 @@ the right YouTube/VK channels automatically — no manual Telegram relay.
 Routing: automotive/car content -> RU only (VK + YouTube-RU).
          everything else        -> both (YouTube-EN and YouTube-RU + VK).
 
+A batch counts against the same daily cap as the bot (3 videos per channel per day,
+shared counter) and a URL that was already published is skipped; --ignore-cap and
+--republish override that on purpose.
+
 Usage:
-    python publish_from_urls.py --urls-file urls.txt [--dry-run]
-    python publish_from_urls.py --urls URL1 URL2 ... [--dry-run]
+    python publish_from_urls.py --urls-file urls.txt [--dry-run] [--ignore-cap] [--republish]
+    python publish_from_urls.py --urls URL1 URL2 ... [--dry-run] [--ignore-cap] [--republish]
 """
 
 import argparse
@@ -27,6 +31,9 @@ import config_ru2
 from common.gemini_client import GeminiContentGenerator
 from common.metadata import load_script_title_and_points
 from common.pdf_source import download_pdf, is_suitable_pdf_url
+from common.publish_state import (
+    DAILY_VIDEO_CAP, already_published, mark_published, publishes_today, record_publish,
+)
 from common.vk_uploader import VKUploader
 from common.youtube_uploader import YouTubeUploader
 from pipeline.step01_extract import extract_pdf
@@ -47,7 +54,11 @@ async def cli_progress(chat_id, text):
 
 
 async def process_url(index: int, url: str, workspace: Path,
-                       gemini_ru, gemini_en, yt_ru, yt_en, vk, dry_run: bool) -> dict:
+                       gemini_ru, gemini_en, yt_ru, yt_en, vk, dry_run: bool,
+                       ignore_cap: bool = False, republish: bool = False) -> dict:
+    if not republish and not dry_run and already_published(url):
+        log.info(f"[SKIP] {url} — already published (use --republish to do it again)")
+        return {"url": url, "status": "skipped", "reason": "already published"}
     suitable, reason = is_suitable_pdf_url(url)
     if not suitable:
         log.warning(f"[SKIP] {url} — {reason}")
@@ -74,6 +85,13 @@ async def process_url(index: int, url: str, workspace: Path,
         log.warning(f"{url}: topic classification failed, no playlist match — proceeding without a playlist")
 
     lang_modes = ["ru"] if category == AUTOMOTIVE_CATEGORY else ["ru", "en"]
+    if not dry_run and not ignore_cap:
+        full = [lang for lang in lang_modes if publishes_today(lang) >= DAILY_VIDEO_CAP]
+        if full:                                # do not spend minutes rendering what cannot go out today
+            log.warning(f"[SKIP] {url} — daily cap ({DAILY_VIDEO_CAP}) reached for {', '.join(full)}; "
+                        f"run again tomorrow or use --ignore-cap")
+            shutil.rmtree(base_dir, ignore_errors=True)
+            return {"url": url, "status": "skipped", "reason": f"daily cap reached for {', '.join(full)}"}
     log.info(f"{url}: category='{category}' -> lang_modes={lang_modes}")
 
     result = {"url": url, "status": "processed", "category": category, "langs": {}}
@@ -128,6 +146,10 @@ async def process_url(index: int, url: str, workspace: Path,
                 lang_result["vk"] = vk.upload_video(
                     str(video_path), title, description,
                     owner_id=vk_owner_id, thumbnail_path=str(thumb_path))
+            uploaded = any((lang_result.get(d) or {}).get("success") for d in ("youtube", "vk"))
+            if uploaded:
+                record_publish(lang)                      # the bot sees this when it checks its own cap
+                mark_published(url)
 
         result["langs"][lang] = lang_result
 
@@ -170,6 +192,10 @@ async def main():
     parser.add_argument("--urls", nargs="*", default=[], help="URLs given directly on the command line")
     parser.add_argument("--dry-run", action="store_true",
                          help="generate everything but skip YouTube/VK publish calls")
+    parser.add_argument("--ignore-cap", action="store_true",
+                         help="publish even if the daily cap for a channel is already reached")
+    parser.add_argument("--republish", action="store_true",
+                         help="process URLs that were already published before")
     parser.add_argument("--workspace", type=Path, default=Path("./workspace/url_batch"))
     args = parser.parse_args()
 
@@ -193,7 +219,8 @@ async def main():
     for i, url in enumerate(urls, 1):
         log.info(f"=== [{i}/{len(urls)}] {url} ===")
         try:
-            result = await process_url(i, url, args.workspace, gemini_ru, gemini_en, yt_ru, yt_en, vk, args.dry_run)
+            result = await process_url(i, url, args.workspace, gemini_ru, gemini_en, yt_ru, yt_en, vk, args.dry_run,
+                                       ignore_cap=args.ignore_cap, republish=args.republish)
         except Exception as e:
             log.exception(f"Unhandled error processing {url}")
             result = {"url": url, "status": "failed", "reason": str(e)}

@@ -101,8 +101,7 @@ PROCESSED_JPMORGAN_FILE = Path("processed_jpmorgan_brief.json")
 # protects against bursts (e.g. several auto-sources catching up on a
 # backlog at once after downtime) flooding a channel in a short window.
 # Applies to every source, manual PDFs included.
-DAILY_VIDEO_CAP = 3
-DAILY_PUBLISH_COUNT_FILE = Path("daily_publish_count.json")
+from common.publish_state import DAILY_VIDEO_CAP, DAILY_PUBLISH_COUNT_FILE
 
 API_ID       = int(config_ru2._required("API_ID"))
 API_HASH     = os.getenv("API_HASH")
@@ -671,6 +670,12 @@ async def handle_message(event):
             await event.reply("🔄 DjVu сконвертирован в PDF.")
         else:
             await client.download_media(event.document, file=str(pdf_path))
+            # A magazine as a PDF: its bookmarks list the articles, and each good one
+            # gets its own episode instead of one video skimming the whole issue.
+            articles = await asyncio.to_thread(ebook_articles, pdf_path)
+            if is_collection(articles) and not any(w in (event.text or "").lower() for w in ("целиком", "whole")):
+                await _process_book_articles(event, user_id, pdf_path, job_dir, articles, "pdf")
+                return
 
         await process_pdf(event.chat_id, user_id, pdf_path, job_dir)
         return

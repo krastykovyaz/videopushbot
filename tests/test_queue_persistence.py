@@ -248,3 +248,79 @@ def test_the_retry_loop_leaves_a_video_alone_while_it_is_being_published(bot_mod
     bot_mod.publishing_now.clear()
     asyncio.run(bot_mod._flush_one_deferred(bot_mod.deferred_publishes[0]))
     assert len(calls) == 1
+
+
+# ── end to end through the real queue: enqueue -> render -> crash while publishing -> restart ──
+def test_a_crash_while_publishing_costs_neither_the_video_nor_a_second_render(bot_mod, tmp_path, monkeypatch):
+    import queue_worker
+    monkeypatch.setattr(bot_mod, "WORKSPACE", tmp_path)
+    sent = []
+    async def fake_send(*a, **k):
+        sent.append(a)
+    monkeypatch.setattr(bot_mod.client, "send_message", fake_send)
+    renders, publishes = [], []
+
+    async def fake_pipeline(job):
+        renders.append(job.job_id)
+        video, thumb = job.job_dir / "output_video.mp4", job.job_dir / "thumbnail.png"
+        video.write_bytes(b"video"); thumb.write_bytes(b"thumb")
+        return video, thumb
+    monkeypatch.setattr(queue_worker, "run_pipeline", fake_pipeline)
+
+    job_dir = tmp_path / "1" / "20261105_130000_000009"
+    job_dir.mkdir(parents=True)
+    (job_dir / "input.pdf").write_bytes(b"%PDF")
+    bot_mod.job_category[job_dir.name] = "Other"
+
+    # ── first life: the process dies in the middle of the upload ──
+    crashed = []
+    async def dying_publish(chat_id, user_id, base, lang, category, video, thumb, **k):
+        publishes.append("attempt 1")
+        crashed.append(True)
+        raise asyncio.CancelledError("the process is killed here")
+    monkeypatch.setattr(bot_mod, "_publish", dying_publish)
+
+    async def first_life():
+        bot_mod.job_queue = queue_worker.JobQueue(1)
+        bot_mod.job_queue.on_start = bot_mod._job_started
+        runner = asyncio.create_task(bot_mod.job_queue.run(on_done_callback=bot_mod.on_job_done))
+        await bot_mod._enqueue_langs(1, 1, job_dir / "input.pdf", job_dir, ["ru"])
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if crashed:
+                break
+        runner.cancel()
+    asyncio.run(first_life())
+    assert renders == [f"{job_dir.name}_ru"] and crashed
+
+    # what is on disk after the "crash"
+    queued = json.loads(bot_mod.DEFERRED_PUBLISH_FILE.read_text())
+    assert [e["base_job_id"] for e in queued] == [job_dir.name]                      # the rendered video waits to be published
+    assert json.loads(bot_mod.PENDING_JOBS_FILE.read_text()) == {}                    # and it is not a job to render again
+    assert (job_dir / "ru" / "output_video.mp4").exists()
+
+    # ── second life: a fresh process ──
+    for d in (bot_mod.pending_jobs, bot_mod.job_category, bot_mod.job_source, bot_mod.job_dedup_pending,
+              bot_mod.job_in_flight, bot_mod.job_langs_left, bot_mod.last_result):
+        d.clear()
+    bot_mod.in_flight_items.clear()
+    bot_mod.publishing_now.clear()
+    bot_mod.deferred_publishes[:] = bot_mod._load_deferred_publishes()
+
+    async def working_publish(chat_id, user_id, base, lang, category, video, thumb, **k):
+        publishes.append("attempt 2")
+        bot_mod.last_result[f"{base}:{lang}"] = {"youtube": {"success": True, "url": "https://y/1"}, "vk": None,
+                                                 "category": category}
+        return True
+    monkeypatch.setattr(bot_mod, "_publish", working_publish)
+
+    async def second_life():
+        bot_mod.job_queue = queue_worker.JobQueue(1)
+        restored = await bot_mod._restore_pending_jobs()
+        await bot_mod._flush_one_deferred(bot_mod.deferred_publishes[0])             # the 60-second check after start
+        return restored
+    assert asyncio.run(second_life()) == (0, 0)
+    assert publishes == ["attempt 1", "attempt 2"]                                    # published once, after the restart
+    assert renders == [f"{job_dir.name}_ru"]                                          # never rendered a second time
+    assert bot_mod.deferred_publishes == [] and json.loads(bot_mod.DEFERRED_PUBLISH_FILE.read_text()) == []
+    assert not (job_dir / "ru").exists()                                              # working files cleaned after the upload

@@ -21,6 +21,14 @@ _FILETYPE = {".epub": "epub", ".mobi": "mobi"}
 # many article-sized pieces, the most interesting ones become episodes instead.
 SPLIT_MAX_ARTICLES = int(os.getenv("EBOOK_SPLIT_ARTICLES", "3"))      # 0 = never split
 SPLIT_MIN_ARTICLES = 8
+PDF_MIN_PAGES = 40                        # a PDF this short with bookmarks is a paper with sections, not a magazine
+# "Chapter 3", "Глава 12. Возвращение", "IV": the contents of a book, whose chapters are
+# not stand-alone articles, however many and however short they are.
+_CHAPTER_TITLE = re.compile(
+    r"^\s*(chapter|part|book|section|глава|часть|книга|раздел|§)\s*[0-9ivxlcdm]+\b[.):]?.{0,30}$"   # "Chapter 3", "Part II"
+    r"|^\s*[0-9]{1,3}[.):](\s.{0,30})?$"                                                           # "3." / "12. Возвращение"
+    r"|^\s*[ivxlcdm]{1,6}[.)](\s.{0,30})?$",                                                       # "IV. The Fall"
+    re.IGNORECASE)
 MIN_ARTICLE_CHARS = 2500
 MAX_MEDIAN_ARTICLE_CHARS = 30000          # longer pieces are book chapters, not articles
 
@@ -76,11 +84,14 @@ def ebook_articles(src: Path) -> list[dict]:
     [{"title", "start", "end" (page range, end exclusive), "chars", "snippet"}].
     Uses the contents level that yields the most pieces with real text."""
     import fitz
-    kind = _FILETYPE.get(src.suffix.lower())
+    suffix = src.suffix.lower()
+    kind = "pdf" if suffix == ".pdf" else _FILETYPE.get(suffix)
     if kind is None:
         return []
     try:
         with fitz.open(str(src), filetype=kind) as doc:
+            if kind == "pdf" and doc.page_count < PDF_MIN_PAGES:
+                return []
             toc = [(lvl, " ".join(str(title).split()), page - 1) for lvl, title, page in doc.get_toc()
                    if 1 <= page <= doc.page_count]
             if not toc:
@@ -119,6 +130,8 @@ def is_collection(articles: list[dict]) -> bool:
     book with long chapters or without a usable table of contents."""
     if SPLIT_MAX_ARTICLES <= 0 or len(articles) < SPLIT_MIN_ARTICLES:
         return False
+    if sum(bool(_CHAPTER_TITLE.match(a.get("title", ""))) for a in articles) >= len(articles) / 2:
+        return False                                     # a book's numbered chapters
     return statistics.median(a["chars"] for a in articles) <= MAX_MEDIAN_ARTICLE_CHARS
 
 

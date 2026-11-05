@@ -83,10 +83,18 @@ class VKUploader:
             if owner_id:
                 params['group_id'] = abs(owner_id)
             info = self._api('shortVideo.create', params)
+            # Names only, never values: the reply holds a one-time upload address.
+            logging.info(f"VK clip: shortVideo.create answered with fields {sorted(info) if isinstance(info, dict) else type(info).__name__}")
+            if not isinstance(info, dict) or not info.get('upload_url') or info.get('video_id') is None:
+                raise Exception("shortVideo.create returned no upload_url/video_id")
             with open(video_path, 'rb') as f:
                 resp = requests.post(info['upload_url'], files={'video_file': f}, timeout=self.UPLOAD_TIMEOUT)
             if resp.status_code != 200:
                 raise Exception(f"clip upload failed: HTTP {resp.status_code}")
+            body = (getattr(resp, "text", "") or "")[:200]
+            logging.info(f"VK clip: upload answered {resp.status_code}: {body}")
+            if '"error"' in body:
+                raise Exception(f"clip upload refused: {body}")
             owner = info.get('owner_id') or (-abs(owner_id) if owner_id else '')
             url = f"https://vk.com/clip{owner}_{info['video_id']}"
             logging.info(f"✅ VK clip: {url}")

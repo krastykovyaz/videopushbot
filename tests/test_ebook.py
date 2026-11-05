@@ -148,3 +148,73 @@ def test_a_kf8_book_saved_as_mobi_gets_a_useful_message(tmp_path, monkeypatch):
     src.write_bytes(b"x")
     with pytest.raises(ebook.EbookError, match="KF8/AZW3"):
         ebook.ebook_to_pdf(src, tmp_path / "input.pdf")
+
+
+# ── a magazine as a PDF, and a book that only looks like one ──────────────────
+def _bookmarked_pdf(path, titles, pages_each=4, filler=True):
+    """A PDF whose bookmarks point at the first page of each piece."""
+    import fitz
+    doc = fitz.open()
+    toc = []
+    for n, title in enumerate(titles):
+        for k in range(pages_each):
+            page = doc.new_page(width=595, height=842)
+            body = " ".join(f"word{n}_{k}_{i}" for i in range(260)) if filler else "x"       # Latin: the built-in PDF font has no Cyrillic
+            page.insert_textbox(fitz.Rect(40, 60, 555, 800), (title + "\n" if k == 0 else "") + body, fontsize=9)
+            if k == 0:
+                toc.append([1, title, len(doc)])
+    doc.set_toc(toc)
+    doc.save(str(path))
+    return path
+
+
+def test_a_pdf_magazine_with_bookmarks_is_split_like_an_epub(tmp_path):
+    titles = [f"Report from city {i}" for i in range(10)]                 # 10 x 4 pages = 40 pages
+    pdf = _bookmarked_pdf(tmp_path / "mag.pdf", titles)
+    arts = ebook.ebook_articles(pdf)
+    assert [a["title"] for a in arts] == titles and all(a["end"] - a["start"] == 4 for a in arts)
+    assert ebook.is_collection(arts)
+    out = ebook.article_to_pdf(pdf, arts[3], tmp_path / "a3.pdf")          # the PDF is its own "converted book"
+    import fitz
+    with fitz.open(str(out)) as doc:
+        text, pages = " ".join(p.get_text() for p in doc), doc.page_count
+    assert pages == 4 and "Report from city 3" in text and "word3_0_0" in text
+    assert "word2_" not in text and "word4_" not in text and "Report from city 4" not in text
+
+
+def test_a_short_pdf_with_section_bookmarks_is_a_paper_not_a_magazine(tmp_path):
+    pdf = _bookmarked_pdf(tmp_path / "paper.pdf", [f"Section {chr(65 + i)} of the study" for i in range(9)], pages_each=2)
+    assert ebook.ebook_articles(pdf) == []                                 # 18 pages: under PDF_MIN_PAGES
+    assert ebook.ebook_articles(_epub(tmp_path / "x.epub")) == []
+
+
+def test_a_pdf_without_bookmarks_is_left_alone(tmp_path):
+    import fitz
+    doc = fitz.open()
+    for _ in range(45):
+        doc.new_page().insert_text((60, 60), "текст " * 40)
+    doc.save(str(tmp_path / "nobm.pdf"))
+    assert ebook.ebook_articles(tmp_path / "nobm.pdf") == []
+
+
+def test_numbered_chapters_make_a_book_not_a_collection(tmp_path):
+    chapters = [{"title": f"Глава {i}", "chars": 9000, "start": i, "end": i + 1} for i in range(1, 25)]
+    assert not ebook.is_collection(chapters)
+    assert not ebook.is_collection([{"title": f"{i}. Возвращение", "chars": 9000} for i in range(1, 25)])
+    assert not ebook.is_collection([{"title": f"Part {'I' * (i % 3 + 1)}", "chars": 9000} for i in range(12)])
+    stories = [{"title": t, "chars": 9000} for t in
+               ["Почему дорожают машины", "3 причины ослабления рубля", "Интервью с директором завода", "Новый Haval",
+                "Что будет с ипотекой", "Город, который не спит", "Как делают Lada", "Рынок б/у в 2026"]]
+    assert ebook.is_collection(stories)
+
+
+def test_a_pdf_magazine_goes_to_the_per_article_path_from_the_handler(handler_bot, monkeypatch):
+    bot_mod, calls, run, event_cls = handler_bot
+    monkeypatch.setattr(bot_mod, "ebook_articles", lambda src: [{"title": f"Статья {i}", "snippet": "s", "chars": 9000,
+                                                                "start": i, "end": i + 1} for i in range(12)])
+    monkeypatch.setattr(bot_mod, "pick_articles", lambda a: a[:2])
+    monkeypatch.setattr(bot_mod, "article_to_pdf", lambda book, art, dst: dst.write_bytes(b"%PDF"))
+    ev = run(bot_mod, event_cls(bot_mod, "TheEconomist.pdf", "application/pdf"))
+    assert len(calls["process"]) == 2 and "12 статей" in ev.replies[-1]
+    ev = run(bot_mod, event_cls(bot_mod, "TheEconomist.pdf", "application/pdf", text="целиком"))
+    assert len(calls["process"]) == 3                                      # one more: the whole file
