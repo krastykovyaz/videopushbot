@@ -303,6 +303,50 @@ def _mark_checked(name: str):
     _atomic_write(CHECKER_STATE_FILE, json.dumps(checker_last_run, indent=2))
 
 
+# Jobs that are queued or rendering, saved so a restart (deploy, crash, outage) does
+# not lose them: the in-memory queue is rebuilt from this file at startup.
+PENDING_JOBS_FILE = Path("pending_jobs.json")
+MAX_JOB_STARTS = 2          # a job that began this many times without finishing is not restored again
+
+
+def _load_pending_jobs() -> dict:
+    if PENDING_JOBS_FILE.exists():
+        try:
+            data = json.loads(PENDING_JOBS_FILE.read_text())
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            log.warning(f"pending_jobs.json: не удалось прочитать ({e}), начинаю с пустого")
+    return {}
+
+
+def _save_pending_jobs():
+    _atomic_write(PENDING_JOBS_FILE, json.dumps(pending_jobs, ensure_ascii=False, indent=2))
+
+
+def _remember_job(job: "Job", webpage: bool, starts: int = 0):
+    base = job.job_dir.parent.name
+    pending_jobs[job.job_id] = {
+        "job_id": job.job_id, "base_job_id": base, "user_id": job.user_id, "chat_id": job.chat_id,
+        "lang": job.lang, "job_dir": str(job.job_dir), "pdf_path": str(job.pdf_path), "webpage": webpage,
+        "category": job_category.get(base), "channel_description": job_channel_description.get(base),
+        "source": job_source.get(base), "starts": starts,
+    }
+    _save_pending_jobs()
+
+
+def _job_started(job: "Job"):
+    entry = pending_jobs.get(job.job_id)
+    if entry is not None:
+        entry["starts"] = entry.get("starts", 0) + 1
+        _save_pending_jobs()
+
+
+def _forget_job(job_id: str):
+    if pending_jobs.pop(job_id, None) is not None:
+        _save_pending_jobs()
+
+
+pending_jobs: dict[str, dict] = {}     # job_id -> entry; filled from disk by _restore_pending_jobs()
 checker_last_run = _load_checker_state()
 handled_messages = _load_handled_messages()
 processed_coindesk_urls = _load_processed_coindesk()
@@ -327,10 +371,42 @@ job_in_flight: dict[str, str] = {}     # base_job_id -> its source item
 job_langs_left: dict[str, int] = {}    # base_job_id -> languages still queued/rendering
 
 
+job_source: dict[str, dict] = {}       # base_job_id -> where the job came from, as plain data
+
+
+def _source_item_and_commit(source: dict) -> tuple[str, Callable[[], None]]:
+    """(in-flight item, dedup commit) for a source description. The description is
+    plain data, so a queued job saved to disk can get both back after a restart."""
+    kind = source["type"]
+    if kind == "arxiv":
+        lang, arxiv_id = source["lang"], source["arxiv_id"]
+        return f"arxiv:{lang}:{arxiv_id}", _dedup_commit(processed_arxiv_ids[lang], arxiv_id, _save_processed_arxiv)
+    if kind == "coindesk":
+        return source["url"], _dedup_commit(processed_coindesk_urls, source["url"], _save_processed_coindesk)
+    if kind == "ru_auto":
+        return source["url"], _dedup_commit(processed_ru_auto_urls, source["url"], _save_processed_ru_auto)
+    if kind == "quarterly":
+        return source["url"], _dedup_commit(
+            processed_quarterly_digest_urls, source["url"], _save_processed_quarterly_digest)
+    if kind == "jpmorgan":
+        def _commit():
+            processed_jpmorgan_state["marker"] = source["marker"]
+            processed_jpmorgan_state["sha256"] = source["sha256"]
+            _save_processed_jpmorgan()
+        return JPMORGAN_WEEKLY_BRIEF_URL, _commit
+    raise ValueError(f"unknown job source: {kind}")
+
+
 def _track_source_item(job_id: str, item: str, commit: Callable[[], None]):
     job_dedup_pending[job_id] = commit
     job_in_flight[job_id] = item
     in_flight_items.add(item)
+
+
+def _track_source(job_id: str, source: dict):
+    item, commit = _source_item_and_commit(source)
+    job_source[job_id] = source
+    _track_source_item(job_id, item, commit)
 
 
 def _untrack_job(job_id: str):
@@ -339,6 +415,7 @@ def _untrack_job(job_id: str):
     language failed, the item must stay eligible for the next check."""
     job_langs_left.pop(job_id, None)
     job_dedup_pending.pop(job_id, None)
+    job_source.pop(job_id, None)
     item = job_in_flight.pop(job_id, None)
     if item:
         in_flight_items.discard(item)
@@ -751,8 +828,7 @@ async def _process_arxiv_channel_post(event, channel_name: str, forced_langs: li
             await client.send_message(OWNER_ID, f"❌ Не удалось скачать {paper['pdf_url']}: {e}")
             continue
 
-        _track_source_item(job_id, item, _dedup_commit(
-            processed_arxiv_ids[lang_key], paper["arxiv_id"], _save_processed_arxiv))
+        _track_source(job_id, {"type": "arxiv", "lang": lang_key, "arxiv_id": paper["arxiv_id"]})
 
         # A channel post is a one-off live event: if one paper of a digest
         # fails here, the remaining papers must still be processed.
@@ -822,6 +898,7 @@ async def _enqueue_langs(chat_id: int, user_id: int, pdf_path: Path, job_dir: Pa
             progress_fn=make_progress_tracker(chat_id),
         )
         job_langs_left[job_dir.name] = job_langs_left.get(job_dir.name, 0) + 1
+        _remember_job(job, webpage=False)
         await job_queue.enqueue(job)
 
 
@@ -855,6 +932,7 @@ async def _enqueue_langs_webpage(chat_id: int, user_id: int, blocks: list, job_d
             pre_extracted_blocks=blocks,
         )
         job_langs_left[job_dir.name] = job_langs_left.get(job_dir.name, 0) + 1
+        _remember_job(job, webpage=True)
         await job_queue.enqueue(job)
 
 
@@ -896,7 +974,7 @@ async def _process_coindesk_article(url: str):
     job_category[job_id] = category
     last_base_job_id[OWNER_ID] = job_id
 
-    _track_source_item(job_id, url, _dedup_commit(processed_coindesk_urls, url, _save_processed_coindesk))
+    _track_source(job_id, {"type": "coindesk", "url": url})
 
     await client.send_message(OWNER_ID, f"🏷 Тема: «{category}» → {'/'.join(l.upper() for l in langs)}")
     await _enqueue_tracked_webpage(job_id, blocks, job_dir, langs)
@@ -937,7 +1015,7 @@ async def _process_ru_auto_story(url: str, title: str):
     job_category[job_id] = AUTOMOTIVE_CATEGORY
     last_base_job_id[OWNER_ID] = job_id
 
-    _track_source_item(job_id, url, _dedup_commit(processed_ru_auto_urls, url, _save_processed_ru_auto))
+    _track_source(job_id, {"type": "ru_auto", "url": url})
 
     await client.send_message(OWNER_ID, f"🏷 Тема: «{AUTOMOTIVE_CATEGORY}» → RU")
     await _enqueue_tracked_webpage(job_id, blocks, job_dir, ["ru"])
@@ -987,8 +1065,7 @@ async def _process_quarterly_digest(url: str, title: str):
     job_category[job_id] = AUTOMOTIVE_CATEGORY
     last_base_job_id[OWNER_ID] = job_id
 
-    _track_source_item(job_id, url, _dedup_commit(
-        processed_quarterly_digest_urls, url, _save_processed_quarterly_digest))
+    _track_source(job_id, {"type": "quarterly", "url": url})
 
     await client.send_message(OWNER_ID, f"🏷 Тема: «{AUTOMOTIVE_CATEGORY}» → RU")
     await _enqueue_tracked_webpage(job_id, blocks, job_dir, ["ru"])
@@ -1033,11 +1110,7 @@ async def _process_jpmorgan_brief(marker: str):
 
     await client.send_message(OWNER_ID, "📈 Новый еженедельный обзор рынка JPMorgan")
 
-    def _commit():
-        processed_jpmorgan_state["marker"] = marker
-        processed_jpmorgan_state["sha256"] = digest
-        _save_processed_jpmorgan()
-    _track_source_item(job_id, JPMORGAN_WEEKLY_BRIEF_URL, _commit)
+    _track_source(job_id, {"type": "jpmorgan", "marker": marker, "sha256": digest})
 
     # Self-classifies via process_pdf (should land on "GPMorgan report
     # debates"), which also auto-splits ru+en since this is never automotive.
@@ -1327,6 +1400,7 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
             _register_deferred(job.chat_id, job.user_id, base_job_id, job.lang, category,
                                video_path, thumb_path, vk_only=False)
     finally:
+        _forget_job(job.job_id)
         left = job_langs_left.get(base_job_id, 1) - 1
         if left > 0:
             job_langs_left[base_job_id] = left
@@ -1477,6 +1551,46 @@ async def _ensure_joined(channel_username: str):
         log.warning(f"@{channel_username}: не удалось подписаться ({e})")
 
 
+async def _restore_pending_jobs() -> tuple[int, int]:
+    """Puts the jobs saved in pending_jobs.json back into the queue, with their
+    category, source tracking and language bookkeeping. Returns (restored, dropped).
+    Dropped: the files are gone, or the job already started MAX_JOB_STARTS times
+    without finishing (it may be what keeps crashing the process)."""
+    saved = _load_pending_jobs()
+    pending_jobs.clear()
+    restored = dropped = 0
+    for entry in saved.values():
+        try:
+            lang_dir = Path(entry["job_dir"])
+            base = entry["base_job_id"]
+            blocks_file = lang_dir.parent / "extracted" / "text_blocks.json"
+            blocks = None
+            if entry.get("starts", 0) >= MAX_JOB_STARTS:
+                raise RuntimeError(f"начиналась {entry['starts']} раз(а) и не завершилась")
+            if entry.get("webpage"):
+                blocks = json.loads(blocks_file.read_text(encoding="utf-8"))
+            elif not Path(entry["pdf_path"]).exists():
+                raise FileNotFoundError(entry["pdf_path"])
+            if entry.get("category"):
+                job_category[base] = entry["category"]
+            if entry.get("channel_description"):
+                job_channel_description[base] = entry["channel_description"]
+            if entry.get("source") and base not in job_source:
+                _track_source(base, entry["source"])
+            job = Job(job_id=entry["job_id"], user_id=entry["user_id"], chat_id=entry["chat_id"],
+                      pdf_path=Path(entry["pdf_path"]), job_dir=lang_dir, lang=entry["lang"],
+                      progress_fn=make_progress_tracker(entry["chat_id"]), pre_extracted_blocks=blocks)
+            job_langs_left[base] = job_langs_left.get(base, 0) + 1
+            _remember_job(job, webpage=bool(entry.get("webpage")), starts=entry.get("starts", 0))
+            await job_queue.enqueue(job)
+            restored += 1
+        except Exception as e:
+            dropped += 1
+            log.warning(f"Задача {entry.get('job_id')} не восстановлена после перезапуска: {e}")
+    _save_pending_jobs()
+    return restored, dropped
+
+
 # ── Старт ────────────────────────────────────────────────────────────────────
 _background_tasks: set = set()
 
@@ -1501,8 +1615,20 @@ def _spawn(name: str, coro_fn):
 
 async def main():
     log.info("Запуск NotebookLM userbot...")
+    # Before the client connects: catch-up replays missed channel posts as soon as it
+    # does, and a restored job must already count as "in flight" by then.
+    job_queue.on_start = _job_started
+    restored, dropped = await _restore_pending_jobs()
     await client.start(phone=PHONE_NUMBER)
     log.info("Клиент подключён. Ожидаем сообщения...")
+    if restored or dropped:
+        log.info(f"Очередь после перезапуска: восстановлено {restored}, не восстановлено {dropped}")
+        try:
+            await client.send_message(
+                OWNER_ID, f"♻️ После перезапуска вернул в очередь задач: {restored}"
+                + (f"\n⚠️ Не восстановлено: {dropped} (нет файлов или задача дважды не завершилась)" if dropped else ""))
+        except Exception as e:
+            log.warning(f"Не удалось сообщить о восстановленной очереди: {e}")
     await _ensure_joined(ARXIV_CHANNEL_EN)
     await _ensure_joined(ARXIV_CHANNEL_RU)
     _spawn("job_queue", lambda: job_queue.run(on_done_callback=on_job_done))

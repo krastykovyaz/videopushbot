@@ -40,6 +40,7 @@ class JobQueue:
         # "no wait" for jobs that were, in practice, waiting hours. This
         # tracks jobs that are enqueued but haven't actually started running.
         self._pending: dict[str, Job] = {}   # job_id → Job
+        self.on_start: Callable[[Job], None] | None = None   # called when a job begins rendering
 
     def queue_size(self) -> int:
         return len(self._pending)
@@ -68,6 +69,11 @@ class JobQueue:
             async with semaphore:
                 self._pending.pop(job.job_id, None)
                 self._active[job.user_id] = job.job_id
+                if self.on_start:
+                    try:
+                        self.on_start(job)
+                    except Exception:
+                        log.exception(f"on_start упал для job {job.job_id}")
                 video_path = thumb_path = None
                 error = None
                 try:

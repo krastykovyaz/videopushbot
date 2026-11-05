@@ -112,7 +112,7 @@ def test_on_job_done_keeps_video_when_publish_crashes(bot_mod, monkeypatch):
     bot_mod._track_source_item(jd.name, "https://src/1", lambda: committed.append(1))
     bot_mod.job_langs_left[jd.name] = 1
 
-    class J: lang, job_dir, chat_id, user_id = "ru", jd / "ru", 1, 1
+    class J: lang, job_dir, chat_id, user_id, job_id = "ru", jd / "ru", 1, 1, jd.name + "_ru"
     asyncio.run(bot_mod.on_job_done(J, jd / "ru" / "output_video.mp4", jd / "ru" / "thumbnail.png", None))
 
     assert (jd / "ru" / "output_video.mp4").exists()
@@ -129,7 +129,7 @@ def test_failed_render_releases_item_without_committing(bot_mod, monkeypatch):
     bot_mod._track_source_item(jd.name, "https://src/2", lambda: committed.append(1))
     bot_mod.job_langs_left[jd.name] = 1
 
-    class J: lang, job_dir, chat_id, user_id = "ru", jd / "ru", 1, 1
+    class J: lang, job_dir, chat_id, user_id, job_id = "ru", jd / "ru", 1, 1, jd.name + "_ru"
     asyncio.run(bot_mod.on_job_done(J, None, None, "TTS OOM"))
     assert committed == [] and "https://src/2" not in bot_mod.in_flight_items
     assert jd.name not in bot_mod.job_dedup_pending       # next check may pick it up again
