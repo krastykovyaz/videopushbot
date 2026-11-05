@@ -192,41 +192,66 @@ def _setup(bot_mod, tmp_path, monkeypatch, category="Auto Detail", lang="ru", vk
 
 def test_auto_episode_gets_a_vk_short_with_links_to_the_full_video(bot_mod, tmp_path, monkeypatch):
     job, base, uploader, sent = _setup(bot_mod, tmp_path, monkeypatch)
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))
     (path, title, description, owner), = uploader.calls
     assert owner == -5 and title == "Зацепка"
     assert "https://vk.com/video-5_1" in description and "https://youtu.be/abc" in description
     assert "https://t.me/autoanalitic" in description
     assert sent and "clip-5_9" in sent[0]
     assert bot_mod._publishes_today("vk_short") == 1
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))     # a retry of the same job: no second short
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))     # a retry of the same job: no second short
     assert len(uploader.calls) == 1
 
 
 def test_no_short_for_other_categories_or_without_a_vk_link_or_over_the_cap(bot_mod, tmp_path, monkeypatch):
     job, base, uploader, _ = _setup(bot_mod, tmp_path, monkeypatch, category="AI Paper Review")
-    asyncio.run(bot_mod._publish_vk_short(job, base, "AI Paper Review"))
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "AI Paper Review"))
     assert uploader.calls == []
 
     job, base, uploader, _ = _setup(bot_mod, tmp_path, monkeypatch, vk_ok=False)
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))     # full video not on VK: nothing to link to
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))     # full video not on VK: nothing to link to
     assert uploader.calls == []
 
     job, base, uploader, _ = _setup(bot_mod, tmp_path, monkeypatch)
     for _ in range(bot_mod.VK_SHORTS_DAILY_CAP):
         bot_mod._record_publish("vk_short")
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))
     assert uploader.calls == []
 
     monkeypatch.setattr(bot_mod, "VK_SHORTS_ENABLED", False)
     bot_mod.daily_publish_count.clear()
     job, base, uploader, _ = _setup(bot_mod, tmp_path, monkeypatch)
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))
     assert uploader.calls == []
 
 
 def test_a_failed_short_never_breaks_the_job(bot_mod, tmp_path, monkeypatch):
     job, base, uploader, sent = _setup(bot_mod, tmp_path, monkeypatch)
     monkeypatch.setattr("pipeline.shorts.make_short", lambda *a: None)
-    asyncio.run(bot_mod._publish_vk_short(job, base, "Auto Detail"))
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))
     assert uploader.calls == [] and bot_mod._publishes_today("vk_short") == 0
+
+
+def test_a_video_published_later_from_the_deferred_queue_still_gets_its_short(bot_mod, tmp_path, monkeypatch):
+    job, base, uploader, sent = _setup(bot_mod, tmp_path, monkeypatch)
+    video = job.job_dir / "output_video.mp4"
+    thumb = job.job_dir / "thumbnail.png"
+    video.write_bytes(b"v"); thumb.write_bytes(b"t")
+    entry = {"chat_id": 1, "user_id": 1, "base_job_id": base, "lang": "ru", "category": "Auto Detail",
+             "video_path": str(video), "thumb_path": str(thumb), "vk_only": False, "attempts": 0}
+    bot_mod.deferred_publishes.append(entry)
+    async def published(*a, **k):                 # the retry loop's upload "succeeds"
+        return True
+    monkeypatch.setattr(bot_mod, "_publish", published)
+    monkeypatch.setattr(bot_mod, "_fully_published", lambda b, l: True)
+    monkeypatch.setattr(bot_mod, "_remove_published_content", lambda d: None)
+    monkeypatch.setattr(bot_mod, "_save_deferred_publishes", lambda: None)
+
+    monkeypatch.setattr(bot_mod.job_queue, "is_idle", lambda: False)      # a job is rendering: no short
+    asyncio.run(bot_mod._flush_one_deferred(entry))
+    assert uploader.calls == [] and entry not in bot_mod.deferred_publishes
+
+    bot_mod.deferred_publishes.append(entry)
+    monkeypatch.setattr(bot_mod.job_queue, "is_idle", lambda: True)
+    asyncio.run(bot_mod._flush_one_deferred(entry))
+    assert len(uploader.calls) == 1 and "https://vk.com/video-5_1" in uploader.calls[0][2]

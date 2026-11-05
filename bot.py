@@ -1283,7 +1283,7 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
             log.exception(f"Публикация {base_job_id}:{job.lang} упала")
 
         try:
-            await _publish_vk_short(job, base_job_id, category)
+            await _publish_vk_short(job.chat_id, job.job_dir, base_job_id, category)
         except Exception:
             log.exception(f"VK-шорт {base_job_id} упал (основное видео не затронуто)")
 
@@ -1307,11 +1307,12 @@ def _short_description(title: str, full_urls: list[str], category: str) -> str:
     return append_footer(f"{title}\n\n▶ Полный выпуск:\n{links}", "ru", category)
 
 
-async def _publish_vk_short(job: "Job", base_job_id: str, category: str):
+async def _publish_vk_short(chat_id: int, lang_dir: Path, base_job_id: str, category: str):
     """Makes the vertical teaser of a just-published RU episode and posts it to
     the VK community. Needs the full video's VK link (that is what the teaser
-    points to); never raises into the publishing flow."""
-    if not (VK_SHORTS_ENABLED and vk_uploader and job.lang == "ru" and category in VK_SHORTS_CATEGORIES):
+    points to). lang_dir is the episode's working folder (script, pictures)."""
+    lang_dir = Path(lang_dir)
+    if not (VK_SHORTS_ENABLED and vk_uploader and lang_dir.name == "ru" and category in VK_SHORTS_CATEGORIES):
         return
     entry = last_result.get(f"{base_job_id}:ru")
     owner_id = config_ru2.CONFIG["vk"]["channels"].get(category)
@@ -1324,13 +1325,13 @@ async def _publish_vk_short(job: "Job", base_job_id: str, category: str):
         log.info(f"VK-шорт {base_job_id}: дневной лимит шортов ({VK_SHORTS_DAILY_CAP}) достигнут, пропускаю")
         return
     try:
-        script = json.loads((job.job_dir / "script.json").read_text(encoding="utf-8"))
+        script = json.loads((lang_dir / "script.json").read_text(encoding="utf-8"))
     except Exception as e:
         log.warning(f"VK-шорт {base_job_id}: нет скрипта эпизода ({e}), пропускаю")
         return
 
     from pipeline.shorts import make_short
-    made = await asyncio.wait_for(asyncio.to_thread(make_short, script, job.job_dir, "ru"),
+    made = await asyncio.wait_for(asyncio.to_thread(make_short, script, lang_dir, "ru"),
                                   timeout=VK_SHORT_TIMEOUT_SECONDS)
     if not made:
         log.warning(f"VK-шорт {base_job_id}: не удалось сделать видео, пропускаю")
@@ -1344,7 +1345,7 @@ async def _publish_vk_short(job: "Job", base_job_id: str, category: str):
     if result.get("success"):
         _record_publish("vk_short")
         kind = "клип" if result.get("kind") == "clip" else "видео (клип не принят VK)"
-        await client.send_message(job.chat_id, f"🎞 VK-шорт ({kind}, {made['seconds']:.0f} с): {result['url']}")
+        await client.send_message(chat_id, f"🎞 VK-шорт ({kind}, {made['seconds']:.0f} с): {result['url']}")
     else:
         log.warning(f"VK-шорт {base_job_id}: загрузка не удалась: {result.get('error')}")
 
@@ -1377,6 +1378,15 @@ async def _flush_one_deferred(entry: dict):
     if _fully_published(entry["base_job_id"], entry["lang"]):
         deferred_publishes.remove(entry)
         _save_deferred_publishes()
+        # A video that waited for the daily cap still gets its short. This loop runs
+        # beside the job queue, so only when nothing is rendering (TTS and ffmpeg are
+        # heavy); otherwise the short is skipped rather than slowing a running job.
+        if job_queue.is_idle():
+            try:
+                await _publish_vk_short(entry["chat_id"], Path(entry["video_path"]).parent,
+                                        entry["base_job_id"], entry["category"])
+            except Exception:
+                log.exception(f"VK-шорт {label} упал (основное видео не затронуто)")
         _remove_published_content(Path(entry["video_path"]).parent)
         return
 

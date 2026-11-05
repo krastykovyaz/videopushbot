@@ -44,6 +44,10 @@ class JobQueue:
     def queue_size(self) -> int:
         return len(self._pending)
 
+    def is_idle(self) -> bool:
+        """Nothing queued and nothing rendering."""
+        return not self._pending and not self._active
+
     def position(self, user_id: int) -> int:
         """Позиция пользователя в очереди (0 = нет задачи)."""
         for i, job in enumerate(self._pending.values(), 1):
