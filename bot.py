@@ -27,6 +27,7 @@ from common.gemini_client import GeminiContentGenerator, append_footer
 from common.metadata import load_script_title_and_points
 from common.patreon_post import format_patreon_post
 from common.djvu import DjvuError, djvu_to_pdf
+from common.ebook import EbookError, ebook_kind, ebook_to_pdf
 from common.pdf_source import download_pdf, is_suitable_pdf_url, get_pdf_change_marker
 from common.vk_uploader import VKUploader
 from common.webpage_extract import (
@@ -454,7 +455,7 @@ async def handle_message(event):
     # /start /help
     if event.text and event.text.strip() in ("/start", "/help"):
         await event.reply(
-            "👋 Привет! Просто отправь PDF-файл статьи.\n\n"
+            "👋 Привет! Просто отправь PDF-файл статьи (или книгу в формате EPUB, MOBI, DjVu).\n\n"
             f"Также слежу за @{ARXIV_CHANNEL_EN} (EN) и @{ARXIV_CHANNEL_RU} (RU) — "
             "новый пост там сам скачивает PDF и запускает генерацию на своём языке.\n\n"
             "Дальше всё автоматически:\n"
@@ -543,17 +544,29 @@ async def handle_message(event):
                 fname = attr.file_name or ""
 
         is_djvu = "djvu" in mime.lower() or fname.lower().endswith((".djvu", ".djv"))
-        if not is_djvu and "pdf" not in mime.lower() and not fname.lower().endswith(".pdf"):
-            await event.reply("❌ Пожалуйста, отправь PDF- или DjVu-файл.")
+        ebook = ebook_kind(mime, fname)
+        if not is_djvu and not ebook and "pdf" not in mime.lower() and not fname.lower().endswith(".pdf"):
+            await event.reply("❌ Пожалуйста, отправь PDF-, EPUB-, MOBI- или DjVu-файл.")
             return
 
         job_id  = datetime.now().strftime("%Y%m%d_%H%M%S_%f")  # microseconds: avoid
         job_dir = WORKSPACE / str(user_id) / job_id            # collisions across PDFs sent seconds apart
         job_dir.mkdir(parents=True, exist_ok=True)
 
-        await event.reply("📥 Получил! Скачиваю " + ("DjVu..." if is_djvu else "PDF..."))
+        await event.reply("📥 Получил! Скачиваю " + ("DjVu..." if is_djvu else ebook.upper() + "..." if ebook else "PDF..."))
         pdf_path = job_dir / "input.pdf"
-        if is_djvu:
+        if ebook:
+            book_path = job_dir / f"input.{ebook}"
+            await client.download_media(event.document, file=str(book_path))
+            try:
+                await asyncio.to_thread(ebook_to_pdf, book_path, pdf_path)
+            except EbookError as e:
+                await event.reply(f"❌ {e}")
+                return
+            finally:
+                book_path.unlink(missing_ok=True)
+            await event.reply(f"🔄 {ebook.upper()} сконвертирован в PDF.")
+        elif is_djvu:
             djvu_path = job_dir / "input.djvu"
             await client.download_media(event.document, file=str(djvu_path))
             try:
