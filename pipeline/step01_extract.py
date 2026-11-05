@@ -5,6 +5,7 @@
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import fitz  # pymupdf
@@ -15,6 +16,13 @@ FIGURE_RENDER_WIDTH = 2800   # px: wide enough that a figure zoomed 1.5x still s
 PAGE_RENDER_WIDTH = 1900
 MAX_FIGURES = 14             # vector figures kept per document (captioned ones first)
 MIN_VISUALS = 3              # below this many figures, text pages are added as scrolled pages
+# A magazine can hold over a thousand pictures (a 280-page issue: 1157 images, 2 GB of
+# PNGs and four minutes per language). An episode shows a few dozen at most, so only
+# that many are saved, spread over the whole document; photos are scaled to a sane size
+# and kept as JPEG.
+MAX_RASTER_IMAGES = int(os.getenv("MAX_RASTER_IMAGES", "40"))
+MAX_IMAGE_SIDE = 2400        # px, longest side of a saved picture (the frame is 1920 wide; leaves room to zoom)
+JPEG_QUALITY = 88
 _CAPTION_KEYWORDS = ("figure", "fig.", "fig ", "table", "рис.", "рисунок", "таблица")
 
 
@@ -35,6 +43,7 @@ def extract_pdf(pdf_path: Path, job_dir: Path, with_images: bool = True) -> list
     img_dir.mkdir(parents=True, exist_ok=True)
 
     doc = fitz.open(str(pdf_path))
+    chosen_images = _choose_raster_images(doc) if with_images else set()
     pages = []
     page_candidates = []     # pages with vector graphics but no figure found
 
@@ -59,32 +68,22 @@ def extract_pdf(pdf_path: Path, job_dir: Path, with_images: bool = True) -> list
         raster_boxes = []
         for img_idx, img_info in enumerate(page.get_images(full=True)):
             xref = img_info[0]
+            if not _usable_size(img_info[2], img_info[3]):      # иконки, разделители, декор
+                continue
             try:
-                pix = fitz.Pixmap(doc, xref)
-                if pix.n > 4:  # CMYK → RGB
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-                if pix.width < 100 or pix.height < 100:  # пропустить иконки
-                    continue
-
-                # Фильтр мусорных картинок:
-                # 1. Слишком узкие/широкие (палитры, разделители, UI-элементы)
-                aspect = pix.width / pix.height
-                if aspect > 5.0 or aspect < 0.2:
-                    log.info(f"Пропускаю картинку {pix.width}x{pix.height} (aspect {aspect:.1f})")
-                    continue
-                # 2. Слишком маленькая площадь (декоративные элементы)
-                if pix.width * pix.height < 40000:  # меньше ~200x200
-                    continue
-
-                img_filename = f"p{page_num:03d}_i{img_idx:02d}.png"
-                img_path = img_dir / img_filename
-                pix.save(str(img_path))
-
-                # bbox изображения на странице
+                # bbox изображения на странице (нужен и для невыбранных: по нему
+                # векторная область под картинкой не считается отдельным рисунком)
                 img_bbox = page.get_image_bbox(img_info)
                 bbox_y = img_bbox.y0 if img_bbox else 0.0
                 if img_bbox:
                     raster_boxes.append(fitz.Rect(img_bbox))
+                if (page_num, img_idx) not in chosen_images:
+                    continue
+
+                pix = fitz.Pixmap(doc, xref)
+                if pix.n - pix.alpha > 3:  # CMYK → RGB
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                img_path = _save_image(pix, img_dir / f"p{page_num:03d}_i{img_idx:02d}", _is_photo(doc, xref))
 
                 # Подпись: ищем строку "Figure N:" / "Рис. N:" рядом
                 caption = _find_caption(text_blocks, bbox_y, page.rect.height)
@@ -156,6 +155,70 @@ def extract_pdf(pdf_path: Path, job_dir: Path, with_images: bool = True) -> list
     log.info(f"Извлечено {len(pages)} страниц, "
              f"{sum(len(p['images']) for p in pages)} изображений → {out_json}")
     return pages
+
+
+def _usable_size(width: int, height: int) -> bool:
+    """Not an icon, a divider or a decorative strip."""
+    if width < 100 or height < 100 or width * height < 40000:
+        return False
+    return 0.2 <= width / height <= 5.0
+
+
+def _choose_raster_images(doc) -> set[tuple[int, int]]:
+    """(page, image index) of the raster pictures worth saving: every usable one when
+    there are few, otherwise MAX_RASTER_IMAGES spread evenly over the document —
+    the biggest picture of a page first. A picture reused on many pages (a logo,
+    a background) counts once."""
+    candidates, seen = [], set()
+    for page_num in range(len(doc)):
+        for img_idx, info in enumerate(doc[page_num].get_images(full=True)):
+            xref, width, height = info[0], info[2], info[3]
+            if xref in seen or not _usable_size(width, height):
+                continue
+            seen.add(xref)
+            candidates.append((page_num, img_idx, width * height))
+    if len(candidates) <= MAX_RASTER_IMAGES:
+        return {(p, i) for p, i, _ in candidates}
+
+    best = {}
+    for cand in candidates:
+        if cand[2] > best.get(cand[0], (0, 0, 0))[2]:
+            best[cand[0]] = cand
+    firsts = [best[p] for p in sorted(best)]
+    if len(firsts) >= MAX_RASTER_IMAGES:
+        last = len(firsts) - 1
+        picks = {round(k * last / (MAX_RASTER_IMAGES - 1)) for k in range(MAX_RASTER_IMAGES)}
+        chosen = [firsts[k] for k in sorted(picks)]
+    else:
+        rest = sorted((c for c in candidates if c not in firsts), key=lambda c: c[2], reverse=True)
+        chosen = firsts + rest[:MAX_RASTER_IMAGES - len(firsts)]
+    log.info(f"Картинок в документе: {len(candidates)}, беру {len(chosen)} (равномерно по страницам)")
+    return {(p, i) for p, i, _ in chosen}
+
+
+def _is_photo(doc, xref: int) -> bool:
+    """Stored in the PDF as JPEG/JPEG2000 (a photo) rather than losslessly (a diagram)."""
+    try:
+        return any(name in doc.xref_get_key(xref, "Filter")[1] for name in ("DCTDecode", "JPXDecode"))
+    except Exception:
+        return False
+
+
+def _save_image(pix, stem: Path, photo: bool) -> Path:
+    """Scales an oversized picture down and saves a photo as JPEG, anything else
+    (diagrams, screenshots, pictures with transparency) as PNG."""
+    longest = max(pix.width, pix.height)
+    if longest > MAX_IMAGE_SIDE:
+        k = MAX_IMAGE_SIDE / longest
+        # the explicit clip=None is required by older PyMuPDF (1.24), which has no default for it
+        pix = fitz.Pixmap(pix, max(1, round(pix.width * k)), max(1, round(pix.height * k)), None)
+    if photo and not pix.alpha and pix.colorspace is not None:
+        path = stem.with_name(stem.name + ".jpg")
+        pix.save(str(path), jpg_quality=JPEG_QUALITY)
+    else:
+        path = stem.with_name(stem.name + ".png")
+        pix.save(str(path))
+    return path
 
 
 def _find_caption(text_blocks: list[dict], img_y: float, page_height: float) -> str:

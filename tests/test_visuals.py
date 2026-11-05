@@ -268,3 +268,67 @@ def test_text_only_extraction_renders_no_pictures(tmp_path):
     pages = step01_extract.extract_pdf(_paper_pdf(tmp_path / "paper.pdf", figures=3), tmp_path / "job", with_images=False)
     assert pages and all(p["images"] == [] for p in pages) and "Introduction" in pages[0]["text"]
     assert not list((tmp_path / "job" / "extracted" / "images").glob("*.png"))
+
+
+# ── picture-heavy documents: only a few dozen pictures are saved ──────────────
+def _photo_bytes(size, color, fmt="JPEG"):
+    import io
+    img = Image.new("RGB", size, color)
+    for x in range(0, size[0], 97):                                   # some detail, so JPEG has work to do
+        img.paste((255 - color[0], color[1], 255 - color[2]), (x, 0, x + 31, size[1]))
+    buf = io.BytesIO()
+    img.save(buf, fmt, quality=90)
+    return buf.getvalue()
+
+
+def _picture_book(path, pages=60, per_page=2, size=(900, 600)):
+    import fitz
+    doc = fitz.open()
+    logo = _photo_bytes((300, 300), (10, 10, 10))
+    for p in range(pages):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((60, 60), f"Страница {p} " + "текст журнала " * 20, fontsize=10)
+        page.insert_image(fitz.Rect(480, 20, 560, 100), stream=logo)                     # the same logo on every page
+        for k in range(per_page):
+            w = size[0] + (300 if k == 0 else 0)                                       # the first picture is the bigger one
+            page.insert_image(fitz.Rect(60, 120 + k * 330, 500, 420 + k * 330),
+                              stream=_photo_bytes((w, size[1]), (p * 4 % 255, 80 + k * 60, 150)))
+    doc.save(str(path))
+    return path
+
+
+def test_a_picture_heavy_document_keeps_a_spread_of_pictures_not_all_of_them(tmp_path):
+    from pipeline import step01_extract
+    pages = step01_extract.extract_pdf(_picture_book(tmp_path / "mag.pdf"), tmp_path / "job")
+    with_pictures = [p["page"] for p in pages if p["images"]]
+    saved = [i for p in pages for i in p["images"]]
+    assert len(saved) == step01_extract.MAX_RASTER_IMAGES                 # not 60 x 2 + the logo
+    assert with_pictures[0] == 0 and with_pictures[-1] == 59              # from the start to the end of the issue
+    assert max(b - a for a, b in zip(with_pictures, with_pictures[1:])) <= 3    # no long stretch without pictures
+    assert all(Image.open(i["path"]).width == 1200 for i in saved)        # the bigger picture of each page
+    assert all(Path(i["path"]).suffix == ".jpg" for i in saved)           # photos stay JPEG
+    assert len(list((tmp_path / "job" / "extracted" / "images").iterdir())) == len(saved)
+
+
+def test_a_repeated_logo_is_saved_once_and_small_documents_keep_everything(tmp_path):
+    from pipeline import step01_extract
+    pages = step01_extract.extract_pdf(_picture_book(tmp_path / "small.pdf", pages=5), tmp_path / "job")
+    saved = [i for p in pages for i in p["images"]]
+    assert len(saved) == 5 * 2 + 1                                         # every photo, the logo only once
+    assert sum(Image.open(i["path"]).size == (300, 300) for i in saved) == 1
+
+
+def test_huge_photos_are_scaled_down_and_diagrams_stay_lossless(tmp_path):
+    import fitz
+    from pipeline import step01_extract
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((60, 60), "Текст " * 40, fontsize=10)
+    page.insert_image(fitz.Rect(60, 100, 500, 400), stream=_photo_bytes((5000, 3000), (40, 90, 160)))
+    page.insert_image(fitz.Rect(60, 430, 500, 700), stream=_photo_bytes((800, 500), (250, 250, 250), "PNG"))
+    doc.save(str(tmp_path / "two.pdf"))
+    pages = step01_extract.extract_pdf(tmp_path / "two.pdf", tmp_path / "job")
+    by_suffix = {Path(i["path"]).suffix: Image.open(i["path"]) for i in pages[0]["images"]}
+    assert max(by_suffix[".jpg"].size) == step01_extract.MAX_IMAGE_SIDE and by_suffix[".jpg"].size == (2400, 1440)
+    assert by_suffix[".png"].size == (800, 500)
+    assert (tmp_path / "job" / "extracted" / "images").joinpath(Path(pages[0]["images"][0]["path"]).name).stat().st_size < 1_500_000
