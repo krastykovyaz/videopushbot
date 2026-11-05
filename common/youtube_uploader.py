@@ -58,8 +58,7 @@ class YouTubeUploader:
             try:
                 logging.info("YouTube: refreshing token...")
                 creds.refresh(Request())
-                with open(self.token_file, 'wb') as f:
-                    pickle.dump(creds, f)
+                self._save_token(creds)
             except Exception as e:
                 logging.warning(f"YouTube ({self.token_file}): refresh failed ({e}), needs re-authorization")
                 creds = None
@@ -72,6 +71,16 @@ class YouTubeUploader:
 
         self.youtube = build('youtube', 'v3', credentials=creds)
         logging.info("✅ YouTube API ready")
+
+    def _save_token(self, creds):
+        """Owner-only and atomic: the token gives full access to the channel, and a
+        crash mid-write must not leave a truncated file (the bot would lose its login)."""
+        tmp = f"{self.token_file}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            pickle.dump(creds, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.token_file)
 
     # ── Headless-server OAuth: copy-paste flow, no local browser needed ────────
     def start_manual_authorization(self) -> str:
@@ -97,8 +106,7 @@ class YouTubeUploader:
         code = self._extract_code(code_or_url)
         self._pending_flow.fetch_token(code=code)
         creds = self._pending_flow.credentials
-        with open(self.token_file, 'wb') as f:
-            pickle.dump(creds, f)
+        self._save_token(creds)
         self.youtube = build('youtube', 'v3', credentials=creds)
         self._pending_flow = None
         logging.info(f"✅ YouTube ({self.token_file}): manual authorization complete")

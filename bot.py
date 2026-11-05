@@ -27,7 +27,9 @@ from common.gemini_client import GeminiContentGenerator, append_footer
 from common.metadata import load_script_title_and_points
 from common.patreon_post import format_patreon_post
 from common.djvu import DjvuError, djvu_to_pdf
-from common.ebook import EbookError, ebook_kind, ebook_to_pdf
+from common.ebook import (
+    EbookError, article_to_pdf, ebook_articles, ebook_kind, ebook_to_pdf, is_collection, pick_articles,
+)
 from common.pdf_source import download_pdf, is_suitable_pdf_url, get_pdf_change_marker
 from common.vk_uploader import VKUploader
 from common.webpage_extract import (
@@ -566,11 +568,18 @@ async def handle_message(event):
             await client.download_media(event.document, file=str(book_path))
             try:
                 await asyncio.to_thread(ebook_to_pdf, book_path, pdf_path)
+                articles = await asyncio.to_thread(ebook_articles, book_path)
             except EbookError as e:
                 await event.reply(f"❌ {e}")
                 return
             finally:
                 book_path.unlink(missing_ok=True)
+            # A magazine or a collection of essays: episodes about its best articles,
+            # not one episode that skims the whole issue. "целиком" in the caption opts out.
+            caption = (event.text or "").lower()
+            if is_collection(articles) and not any(w in caption for w in ("целиком", "whole")):
+                await _process_book_articles(event, user_id, pdf_path, job_dir, articles, ebook)
+                return
             await event.reply(f"🔄 {ebook.upper()} сконвертирован в PDF.")
         elif is_djvu:
             djvu_path = job_dir / "input.djvu"
@@ -591,6 +600,29 @@ async def handle_message(event):
 
     if event.text:
         await event.reply("🤔 Не понял. Отправь PDF-файл или /help")
+
+
+async def _process_book_articles(event, user_id: int, book_pdf: Path, book_dir: Path, articles: list, kind: str):
+    """One job per chosen article of a magazine / collection; each is classified and
+    routed on its own (an issue mixes finance, science, cars...)."""
+    chosen = await asyncio.to_thread(pick_articles, articles)
+    listing = "\n".join(f"{n}. {a['title']}" for n, a in enumerate(chosen, 1))
+    await event.reply(
+        f"📚 В {kind.upper()} {len(articles)} статей — делаю выпуски по {len(chosen)} самым интересным:\n{listing}\n\n"
+        f"Чтобы сделать одно видео по всей книге, пришли файл с подписью «целиком».")
+    try:
+        for article in chosen:
+            job_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            job_dir = WORKSPACE / str(user_id) / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                await asyncio.to_thread(article_to_pdf, book_pdf, article, job_dir / "input.pdf")
+                await process_pdf(event.chat_id, user_id, job_dir / "input.pdf", job_dir)
+            except Exception as e:
+                log.exception(f"Статья «{article['title'][:60]}» не поставлена в очередь")
+                await event.reply(f"❌ «{article['title'][:60]}»: {e}")
+    finally:
+        shutil.rmtree(book_dir, ignore_errors=True)        # the whole-book PDF is not needed any more
 
 
 # ── Автослежение за каналами @arxivpaper (EN) и @arxivpaperu (RU) ───────────
