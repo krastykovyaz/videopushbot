@@ -172,3 +172,79 @@ def test_the_worker_reports_when_a_job_starts(tmp_path):
             queue_worker.run_pipeline = real
     asyncio.run(run())
     assert started == ["j1"] and done == [("j1", None)] and q.is_idle()
+
+
+# ── a restart in the middle of publishing ─────────────────────────────────────
+def _rendered(bot_mod, tmp_path, monkeypatch, lang="en"):
+    monkeypatch.setattr(bot_mod, "WORKSPACE", tmp_path)
+    sent = []
+    async def fake_send(*a, **k):
+        sent.append(a)
+    monkeypatch.setattr(bot_mod.client, "send_message", fake_send)
+    job = _pdf_job(bot_mod, tmp_path, lang=lang)
+    video, thumb = job.job_dir / "output_video.mp4", job.job_dir / "thumbnail.png"
+    video.write_bytes(b"v"); thumb.write_bytes(b"t")
+    bot_mod._remember_job(job, webpage=False)
+    return job, video, thumb
+
+
+def test_the_video_is_in_the_publish_queue_on_disk_before_any_upload_starts(bot_mod, tmp_path, monkeypatch):
+    job, video, thumb = _rendered(bot_mod, tmp_path, monkeypatch)
+    base = job.job_dir.parent.name
+    seen = {}
+    async def dying_publish(*a, **k):
+        seen["queued_on_disk"] = [e["base_job_id"] for e in json.loads(bot_mod.DEFERRED_PUBLISH_FILE.read_text())]
+        seen["still_a_pending_job"] = job.job_id in json.loads(bot_mod.PENDING_JOBS_FILE.read_text())
+        seen["marked_as_publishing"] = (base, "en") in bot_mod.publishing_now
+        raise RuntimeError("the process dies here")
+    monkeypatch.setattr(bot_mod, "_publish", dying_publish)
+    asyncio.run(bot_mod.on_job_done(job, video, thumb, None))
+    assert seen == {"queued_on_disk": [base], "still_a_pending_job": False, "marked_as_publishing": True}
+    # after the "crash": the video waits in the publish queue, it is not rendered again
+    assert [e["base_job_id"] for e in bot_mod.deferred_publishes] == [base] and video.exists()
+    assert bot_mod.pending_jobs == {} and (base, "en") not in bot_mod.publishing_now
+
+
+def test_a_fully_published_video_leaves_both_queues_and_its_files_go(bot_mod, tmp_path, monkeypatch):
+    job, video, thumb = _rendered(bot_mod, tmp_path, monkeypatch)
+    base = job.job_dir.parent.name
+    async def publish(chat_id, user_id, base_job_id, lang, *a, **k):
+        bot_mod.last_result[f"{base_job_id}:{lang}"] = {"youtube": {"success": True, "url": "https://y/1"}, "vk": None,
+                                                        "category": "Other"}
+        return True
+    monkeypatch.setattr(bot_mod, "_publish", publish)
+    asyncio.run(bot_mod.on_job_done(job, video, thumb, None))
+    assert bot_mod.deferred_publishes == [] and json.loads(bot_mod.DEFERRED_PUBLISH_FILE.read_text()) == []
+    assert bot_mod.pending_jobs == {} and not job.job_dir.exists()
+
+
+def test_a_finished_upload_is_written_to_disk_at_once(bot_mod, tmp_path, monkeypatch):
+    job, video, thumb = _rendered(bot_mod, tmp_path, monkeypatch, lang="ru")
+    base = job.job_dir.parent.name
+    bot_mod._register_deferred(1, 1, base, "ru", "Auto Detail", video, thumb, vk_only=False)
+    bot_mod.last_result[f"{base}:ru"] = {"youtube": {"success": True, "url": "https://y/1"}, "vk": None}
+    bot_mod._persist_publish_progress(base, "ru")                 # called right after the YouTube upload returns
+    on_disk = json.loads(bot_mod.DEFERRED_PUBLISH_FILE.read_text())[0]
+    assert on_disk["youtube"]["url"] == "https://y/1" and "vk" not in on_disk
+    # the process restarts: memory is empty, the queue entry says YouTube is done
+    bot_mod.last_result.clear()
+    bot_mod._seed_last_result(on_disk)
+    assert bot_mod.last_result[f"{base}:ru"]["youtube"]["success"] is True
+    bot_mod._persist_publish_progress("unknown", "ru")            # nothing queued for it: no error
+
+
+def test_the_retry_loop_leaves_a_video_alone_while_it_is_being_published(bot_mod, tmp_path, monkeypatch):
+    job, video, thumb = _rendered(bot_mod, tmp_path, monkeypatch)
+    base = job.job_dir.parent.name
+    bot_mod._register_deferred(1, 1, base, "en", "Other", video, thumb, vk_only=False)
+    calls = []
+    async def publish(*a, **k):
+        calls.append(a)
+        return True
+    monkeypatch.setattr(bot_mod, "_publish", publish)
+    bot_mod.publishing_now.add((base, "en"))
+    asyncio.run(bot_mod._flush_one_deferred(bot_mod.deferred_publishes[0]))
+    assert calls == []
+    bot_mod.publishing_now.clear()
+    asyncio.run(bot_mod._flush_one_deferred(bot_mod.deferred_publishes[0]))
+    assert len(calls) == 1

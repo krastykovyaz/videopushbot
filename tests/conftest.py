@@ -50,6 +50,7 @@ def bot_mod():
     bot.job_langs_left.clear()
     bot.job_source.clear()
     bot.pending_jobs.clear()
+    bot.publishing_now.clear()
     bot.job_category.clear()
     bot.PENDING_JOBS_FILE.unlink(missing_ok=True)
     return bot

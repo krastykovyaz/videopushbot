@@ -187,7 +187,7 @@ def _choose_raster_images(doc) -> set[tuple[int, int]]:
     firsts = [best[p] for p in sorted(best)]
     if len(firsts) >= MAX_RASTER_IMAGES:
         last = len(firsts) - 1
-        picks = {round(k * last / (MAX_RASTER_IMAGES - 1)) for k in range(MAX_RASTER_IMAGES)}
+        picks = {round(k * last / max(1, MAX_RASTER_IMAGES - 1)) for k in range(MAX_RASTER_IMAGES)}
         chosen = [firsts[k] for k in sorted(picks)]
     else:
         rest = sorted((c for c in candidates if c not in firsts), key=lambda c: c[2], reverse=True)

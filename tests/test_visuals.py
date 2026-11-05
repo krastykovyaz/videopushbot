@@ -332,3 +332,10 @@ def test_huge_photos_are_scaled_down_and_diagrams_stay_lossless(tmp_path):
     assert max(by_suffix[".jpg"].size) == step01_extract.MAX_IMAGE_SIDE and by_suffix[".jpg"].size == (2400, 1440)
     assert by_suffix[".png"].size == (800, 500)
     assert (tmp_path / "job" / "extracted" / "images").joinpath(Path(pages[0]["images"][0]["path"]).name).stat().st_size < 1_500_000
+
+
+def test_a_picture_limit_of_one_still_works(tmp_path, monkeypatch):
+    from pipeline import step01_extract
+    monkeypatch.setattr(step01_extract, "MAX_RASTER_IMAGES", 1)
+    pages = step01_extract.extract_pdf(_picture_book(tmp_path / "m.pdf", pages=6), tmp_path / "job")
+    assert sum(len(p["images"]) for p in pages) == 1

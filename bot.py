@@ -1191,6 +1191,7 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
                 yt.upload_video, str(video_path), title, description,
                 thumbnail_path=str(thumb_path), playlist_id=playlist_id)
             entry["youtube"] = yt_result
+            _persist_publish_progress(base_job_id, lang)
             if yt_result.get("success"):
                 youtube_url = yt_result["url"]
                 did_new_upload = True
@@ -1213,6 +1214,7 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
                 vk_uploader.upload_video, str(video_path), title, description,
                 owner_id=vk_owner_id, thumbnail_path=str(thumb_path))
             entry["vk"] = vk_result
+            _persist_publish_progress(base_job_id, lang)
             if vk_result.get("success"):
                 did_new_upload = True
                 lines.append(f"📹 VK: {vk_result['url']}")
@@ -1303,6 +1305,31 @@ def _seed_last_result(entry: dict):
             res["counted"] = True
 
 
+# (base_job_id, lang) of videos on_job_done is publishing right now: the retry loop
+# must not pick the same video up from the queue in the middle of that.
+publishing_now: set[tuple[str, str]] = set()
+
+
+def _persist_publish_progress(base_job_id: str, lang: str):
+    """Writes "this destination is done" into the video's queue entry the moment an
+    upload succeeds, so a restart right after it cannot upload the same video again."""
+    touched = False
+    for entry in deferred_publishes:
+        if entry["base_job_id"] == base_job_id and entry["lang"] == lang:
+            _sync_deferred_results(entry)
+            touched = True
+    if touched:
+        _save_deferred_publishes()
+
+
+def _drop_deferred(base_job_id: str, lang: str):
+    before = len(deferred_publishes)
+    deferred_publishes[:] = [e for e in deferred_publishes
+                             if not (e["base_job_id"] == base_job_id and e["lang"] == lang)]
+    if len(deferred_publishes) != before:
+        _save_deferred_publishes()
+
+
 def _register_deferred(chat_id, user_id, base_job_id, lang, category, video_path, thumb_path, vk_only):
     key = f"{base_job_id}:{lang}:{vk_only}"
     if any(f"{d['base_job_id']}:{d['lang']}:{d['vk_only']}" == key for d in deferred_publishes):
@@ -1381,24 +1408,37 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
 
         category = job_category.get(base_job_id, "Other")
 
+        # The render is finished: from here the video belongs to the publish queue,
+        # which is on disk. It is put there BEFORE the upload and the job leaves the
+        # saved job queue, so a restart in the middle of publishing neither loses the
+        # video nor renders and uploads it a second time. The entry is removed again
+        # as soon as everything is published; otherwise (daily cap, failed upload,
+        # no authorization) the background loop keeps retrying it.
+        _register_deferred(job.chat_id, job.user_id, base_job_id, job.lang, category,
+                           video_path, thumb_path, vk_only=False)
+        _forget_job(job.job_id)
+        publishing_now.add((base_job_id, job.lang))
         try:
-            await client.send_message(job.chat_id, f"{flag} Видео готово, публикую...")
-            await _publish(job.chat_id, job.user_id, base_job_id, job.lang, category, video_path, thumb_path)
-        except Exception:
-            log.exception(f"Публикация {base_job_id}:{job.lang} упала")
+            try:
+                await client.send_message(job.chat_id, f"{flag} Видео готово, публикую...")
+                await _publish(job.chat_id, job.user_id, base_job_id, job.lang, category, video_path, thumb_path)
+            except Exception:
+                log.exception(f"Публикация {base_job_id}:{job.lang} упала")
 
-        try:
-            await _publish_vk_short(job.chat_id, job.job_dir, base_job_id, category)
-        except Exception:
-            log.exception(f"VK-шорт {base_job_id} упал (основное видео не затронуто)")
-
-        if _fully_published(base_job_id, job.lang):
-            _remove_published_content(job.job_dir)
-        else:
-            # Held back by the daily cap, or an upload failed / isn't authorized:
-            # the background loop keeps retrying until the files expire.
-            _register_deferred(job.chat_id, job.user_id, base_job_id, job.lang, category,
-                               video_path, thumb_path, vk_only=False)
+            if _fully_published(base_job_id, job.lang):
+                _drop_deferred(base_job_id, job.lang)
+                try:
+                    await _publish_vk_short(job.chat_id, job.job_dir, base_job_id, category)
+                except Exception:
+                    log.exception(f"VK-шорт {base_job_id} упал (основное видео не затронуто)")
+                _remove_published_content(job.job_dir)
+            else:
+                try:        # RU on VK but YouTube waiting for the cap: the short can already go out
+                    await _publish_vk_short(job.chat_id, job.job_dir, base_job_id, category)
+                except Exception:
+                    log.exception(f"VK-шорт {base_job_id} упал (основное видео не затронуто)")
+        finally:
+            publishing_now.discard((base_job_id, job.lang))
     finally:
         _forget_job(job.job_id)
         left = job_langs_left.get(base_job_id, 1) - 1
@@ -1458,6 +1498,8 @@ async def _publish_vk_short(chat_id: int, lang_dir: Path, base_job_id: str, cate
 
 async def _flush_one_deferred(entry: dict):
     label = f"{entry['base_job_id']}:{entry['lang']}"
+    if (entry["base_job_id"], entry["lang"]) in publishing_now:
+        return                                    # on_job_done is uploading this one right now
 
     if not Path(entry["video_path"]).exists() or not Path(entry["thumb_path"]).exists():
         # cleanup.py removes working files after RETENTION_DAYS, so there is
