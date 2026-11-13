@@ -1190,7 +1190,10 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
     did_new_upload = False   # only true once something actually succeeds — a
                               # failed attempt must not eat into the daily cap
     deferred = False
-    cap_hit = not force and _publishes_today(lang) >= DAILY_VIDEO_CAP
+    # A video already out on one platform was counted then; finishing it on the other one
+    # is not a new video. (Before: VK uploads used up the RU cap while YouTube RU had a dead
+    # token, and the videos then could not reach YouTube until the next day.)
+    cap_hit = not force and not entry.get("counted") and _publishes_today(lang) >= DAILY_VIDEO_CAP
     yt_dest, vk_dest = f"youtube:{lang}", f"vk:{vk_owner_id}"
 
     if not vk_only:
@@ -1606,8 +1609,9 @@ async def _flush_one_deferred(entry: dict):
             entry["chat_id"], f"🗑 Отложенное видео {label} снято с очереди: файлы удалены по сроку хранения.")
         return
 
-    if _publishes_today(entry["lang"]) >= DAILY_VIDEO_CAP:
-        return                                    # nothing can go out today; stay silent
+    already_out = any((entry.get(d) or {}).get("success") for d in ("youtube", "vk"))
+    if not already_out and _publishes_today(entry["lang"]) >= DAILY_VIDEO_CAP:
+        return                                    # nothing new can go out today; stay silent
     if entry.get("next_try", 0) > time.time():
         return
 

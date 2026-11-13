@@ -307,3 +307,36 @@ def test_the_retry_loop_publishes_once_the_slot_opens(bot_mod, tmp_path, monkeyp
     publish_state.record_upload("youtube:en", when=0)                         # the gap has passed
     asyncio.run(bot_mod._flush_one_deferred(entry))
     assert yt.calls == ["later"] and bot_mod.deferred_publishes == []
+
+
+# ── the daily cap does not block finishing a video that is already out ────────
+def test_a_video_already_on_vk_reaches_youtube_although_vk_used_up_the_cap(bot_mod, tmp_path, monkeypatch):
+    """13 Nov: YouTube RU had a dead token, VK uploads used up the RU cap, and after
+    /youtube_auth the four videos already on VK could not reach YouTube until the next day."""
+    _quiet(bot_mod, monkeypatch)
+    yt = _YT()
+    monkeypatch.setattr(bot_mod, "yt_ru", yt)
+    monkeypatch.setattr(bot_mod, "vk_uploader", None)                       # VK already done for this video
+    monkeypatch.setattr(bot_mod, "_remove_published_content", lambda d: None)
+    monkeypatch.setattr(bot_mod, "_fully_published", lambda b, l: bool((bot_mod.last_result.get(f"{b}:{l}") or {}).get("youtube")))
+    for _ in range(bot_mod.DAILY_VIDEO_CAP):
+        bot_mod._record_publish("ru")                                       # the cap was used up by VK uploads
+    v, t = _video(tmp_path, "on_vk_already", lang="ru")
+    bot_mod._register_deferred(1, 1, "on_vk_already", "ru", "Auto Detail", v, t, vk_only=False)
+    entry = bot_mod.deferred_publishes[0]
+    entry["vk"] = {"success": True, "url": "https://vk.com/video-5_1"}
+    asyncio.run(bot_mod._flush_one_deferred(entry))
+    assert yt.calls == ["on_vk_already"] and bot_mod.deferred_publishes == []
+    assert bot_mod._publishes_today("ru") == bot_mod.DAILY_VIDEO_CAP        # not counted a second time
+
+
+def test_a_video_not_out_anywhere_still_waits_for_the_cap(bot_mod, tmp_path, monkeypatch):
+    _quiet(bot_mod, monkeypatch)
+    yt = _YT()
+    monkeypatch.setattr(bot_mod, "yt_ru", yt)
+    for _ in range(bot_mod.DAILY_VIDEO_CAP):
+        bot_mod._record_publish("ru")
+    v, t = _video(tmp_path, "brand_new", lang="ru")
+    bot_mod._register_deferred(1, 1, "brand_new", "ru", "Auto Detail", v, t, vk_only=False)
+    asyncio.run(bot_mod._flush_one_deferred(bot_mod.deferred_publishes[0]))
+    assert yt.calls == [] and len(bot_mod.deferred_publishes) == 1
