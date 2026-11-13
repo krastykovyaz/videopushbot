@@ -23,7 +23,7 @@ from telethon.tl.functions.channels import JoinChannelRequest
 
 import config_en
 import config_ru2
-from common.gemini_client import GeminiContentGenerator, append_footer
+from common.gemini_client import GeminiContentGenerator, append_footer, subscribe_link
 from common.metadata import load_script_title_and_points
 from common.patreon_post import format_patreon_post
 from common.djvu import DjvuError, djvu_to_pdf
@@ -1453,9 +1453,22 @@ async def on_job_done(job: "Job", video_path, thumb_path, error):
             _untrack_job(base_job_id)
 
 
+# VK cuts a clip's description after about 200 characters ("..") - the subscribe line
+# of the normal footer never showed. Clips get a short one, most important first.
+VK_CLIP_DESCRIPTION_MAX = 190
+
+
 def _short_description(title: str, full_urls: list[str], category: str) -> str:
-    links = "\n".join(full_urls)
-    return append_footer(f"{title}\n\n▶ Полный выпуск:\n{links}", "ru", category)
+    """Hook, the full episode on VK, the Telegram channel; the YouTube link only if it fits."""
+    vk_url, others = full_urls[0], full_urls[1:]
+    tail = f"\n\n▶ Полный выпуск: {vk_url}\nПодписывайся - {subscribe_link(category)}"
+    for url in others:
+        longer = tail.replace("\nПодписывайся", f"\nYouTube: {url}\nПодписывайся", 1)
+        if len(title) + len(longer) <= VK_CLIP_DESCRIPTION_MAX:
+            tail = longer
+    room = VK_CLIP_DESCRIPTION_MAX - len(tail)
+    head = title if len(title) <= room else title[:max(0, room - 1)].rstrip() + "…"
+    return head + tail
 
 
 async def _publish_vk_short(chat_id: int, lang_dir: Path, base_job_id: str, category: str):
@@ -1495,8 +1508,8 @@ async def _publish_vk_short(chat_id: int, lang_dir: Path, base_job_id: str, cate
     entry["short"] = result
     if result.get("success"):
         _record_publish("vk_short")
-        kind = "клип" if result.get("kind") == "clip" else "видео (клип не принят VK)"
-        await client.send_message(chat_id, f"🎞 VK-шорт ({kind}, {made['seconds']:.0f} с): {result['url']}")
+        kind = "клип" if result.get("kind") == "clip" else "обычное видео (VK не сделал из него клип)"
+        await client.send_message(chat_id, f"🎞 VK-шорт — {kind}, {made['seconds']:.0f} с: {result['url']}")
     else:
         log.warning(f"VK-шорт {base_job_id}: загрузка не удалась: {result.get('error')}")
 

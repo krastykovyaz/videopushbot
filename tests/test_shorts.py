@@ -129,35 +129,6 @@ def test_make_short_returns_the_video_and_swallows_failures(tmp_path, monkeypatc
 
 
 # ── VK upload and the bot hook ───────────────────────────────────────────────
-def test_vk_clip_falls_back_to_a_regular_video(tmp_path, monkeypatch):
-    from common import vk_uploader
-    up = vk_uploader.VKUploader("t")
-    f = tmp_path / "s.mp4"
-    f.write_bytes(b"x" * 10)
-    def api(method, params):
-        if method == "shortVideo.create":
-            raise Exception("VK API error 3: Unknown method")
-        raise AssertionError(method)
-    monkeypatch.setattr(up, "_api", api)
-    monkeypatch.setattr(up, "upload_video", lambda *a, **k: {"success": True, "url": "https://vk.com/video-1_2"})
-    res = up.upload_short(str(f), "T", "D", owner_id=-5)
-    assert res["success"] and res["kind"] == "video"
-
-
-def test_vk_clip_success_returns_a_clip_url(tmp_path, monkeypatch):
-    from common import vk_uploader
-    up = vk_uploader.VKUploader("t")
-    f = tmp_path / "s.mp4"
-    f.write_bytes(b"x" * 10)
-    seen = {}
-    monkeypatch.setattr(up, "_api", lambda m, p: seen.update(method=m, params=p) or
-                        {"upload_url": "https://u/x", "owner_id": -5, "video_id": 77})
-    monkeypatch.setattr(vk_uploader.requests, "post", lambda url, **k: type("R", (), {"status_code": 200})())
-    res = up.upload_short(str(f), "T", "D", owner_id=-5)
-    assert res == {"success": True, "video_id": 77, "url": "https://vk.com/clip-5_77", "kind": "clip"}
-    assert seen["method"] == "shortVideo.create" and seen["params"]["group_id"] == 5 and seen["params"]["file_size"] == 10
-
-
 class _Uploader:
     def __init__(self, ok=True):
         self.calls, self.ok = [], ok
@@ -257,26 +228,82 @@ def test_a_video_published_later_from_the_deferred_queue_still_gets_its_short(bo
     assert len(uploader.calls) == 1 and "https://vk.com/video-5_1" in uploader.calls[0][2]
 
 
-def test_vk_clip_with_an_unexpected_reply_falls_back_with_a_clear_reason(tmp_path, monkeypatch, caplog):
-    import logging
+
+
+# ── VK turns a vertical upload into a clip by itself ───────────────────────────
+def _vk(monkeypatch, tmp_path, types, upload_ok=True):
     from common import vk_uploader
     up = vk_uploader.VKUploader("t")
     f = tmp_path / "s.mp4"
     f.write_bytes(b"x" * 10)
-    monkeypatch.setattr(up, "_api", lambda m, p: {"something": "else"})
-    monkeypatch.setattr(up, "upload_video", lambda *a, **k: {"success": True, "url": "https://vk.com/video-1_2"})
-    with caplog.at_level(logging.INFO):
-        res = up.upload_short(str(f), "T", "D", owner_id=-5)
-    assert res["kind"] == "video" and "no upload_url/video_id" in caplog.text and "['something']" in caplog.text
+    monkeypatch.setattr(vk_uploader.time, "sleep", lambda s: None)
+    monkeypatch.setattr(up, "upload_video", lambda *a, **k: (
+        {"success": True, "video_id": 309, "owner_id": -5, "url": "https://vk.com/video-5_309"} if upload_ok
+        else {"success": False, "error": "upload failed"}))
+    asked = []
+    def api(method, params):
+        assert method == "video.get" and params["videos"] == "-5_309" and params["v"] == "5.199"
+        asked.append(method)
+        t = types[min(len(asked), len(types)) - 1]
+        if isinstance(t, Exception):
+            raise t
+        return {"items": [{"type": t}]}
+    monkeypatch.setattr(up, "_api", api)
+    return up, str(f), asked
 
 
-def test_vk_clip_upload_that_answers_with_an_error_body_falls_back(tmp_path, monkeypatch):
+def test_a_short_vk_made_into_a_clip_gets_the_clip_link(tmp_path, monkeypatch):
+    up, f, asked = _vk(monkeypatch, tmp_path, ["short_video"])
+    res = up.upload_short(f, "T", "D", owner_id=-5)
+    assert res["kind"] == "clip" and res["url"] == "https://vk.com/clip-5_309" and asked == ["video.get"]
+
+
+def test_vk_is_asked_again_while_it_is_still_processing(tmp_path, monkeypatch):
+    up, f, asked = _vk(monkeypatch, tmp_path, ["video", "short_video"])
+    assert up.upload_short(f, "T", "D", owner_id=-5)["kind"] == "clip" and len(asked) == 2
+
+
+def test_a_short_that_stays_a_regular_video_is_reported_as_one(tmp_path, monkeypatch):
+    from common import vk_uploader
+    up, f, asked = _vk(monkeypatch, tmp_path, ["video"])
+    res = up.upload_short(f, "T", "D", owner_id=-5)
+    assert res == {"success": True, "video_id": 309, "owner_id": -5, "url": "https://vk.com/video-5_309", "kind": "video"}
+    assert len(asked) == vk_uploader.VKUploader.CLIP_CHECKS
+
+
+def test_a_failed_type_check_still_keeps_the_upload(tmp_path, monkeypatch):
+    up, f, asked = _vk(monkeypatch, tmp_path, [Exception("VK API error 6: Too many requests")])
+    res = up.upload_short(f, "T", "D", owner_id=-5)
+    assert res["success"] and res["kind"] == "video" and res["url"].endswith("video-5_309")
+
+
+def test_a_failed_upload_is_reported_without_asking_vk(tmp_path, monkeypatch):
+    up, f, asked = _vk(monkeypatch, tmp_path, ["short_video"], upload_ok=False)
+    res = up.upload_short(f, "T", "D", owner_id=-5)
+    assert res["success"] is False and res["kind"] == "video" and asked == []
+
+
+def test_vk_api_version_can_be_chosen_per_call(monkeypatch):
     from common import vk_uploader
     up = vk_uploader.VKUploader("t")
-    f = tmp_path / "s.mp4"
-    f.write_bytes(b"x" * 10)
-    monkeypatch.setattr(up, "_api", lambda m, p: {"upload_url": "https://u/x", "owner_id": -5, "video_id": 7})
-    monkeypatch.setattr(vk_uploader.requests, "post",
-                        lambda url, **k: type("R", (), {"status_code": 200, "text": '{"error": "bad file"}'})())
-    monkeypatch.setattr(up, "upload_video", lambda *a, **k: {"success": True, "url": "https://vk.com/video-1_3"})
-    assert up.upload_short(str(f), "T", "D", owner_id=-5)["kind"] == "video"
+    sent = {}
+    monkeypatch.setattr(vk_uploader.requests, "post", lambda url, data, timeout: sent.update(data) or
+                        type("R", (), {"json": lambda self: {"response": {}}})())
+    up._api("video.get", {"v": "5.199"})
+    assert sent["v"] == "5.199"
+    up._api("video.save", {})
+    assert sent["v"] == vk_uploader.VKUploader.API_VERSION
+
+
+# ── a clip description VK does not cut ─────────────────────────────────────────
+def test_clip_description_keeps_the_links_within_vks_limit(bot_mod):
+    vk, yt = "https://vk.com/video-231412734_456239308", "https://www.youtube.com/watch?v=abcdefghijk"
+    short = bot_mod._short_description("Поддельное масло: 2 миллиона упаковок", [vk, yt], "Auto Detail")
+    assert len(short) <= bot_mod.VK_CLIP_DESCRIPTION_MAX
+    assert vk in short and yt in short and "https://t.me/autoanalitic" in short
+    assert short.index(vk) < short.index("t.me/autoanalitic")
+    long_title = "Очень длинная зацепка про рынок подержанных автомобилей и утильсбор " * 3
+    cut = bot_mod._short_description(long_title, [vk, yt], "Auto Detail")
+    assert len(cut) <= bot_mod.VK_CLIP_DESCRIPTION_MAX and "…" in cut
+    assert vk in cut and "https://t.me/autoanalitic" in cut                 # the links survive, the hook is shortened
+    assert "https://t.me/arxivpaper" in bot_mod._short_description("x", [vk], "AI Paper Review")

@@ -57,6 +57,11 @@ _RU_FOOTER_TEMPLATE = (
 _RU_FOOTER = _RU_FOOTER_TEMPLATE.format(channel="arxivpaper")
 _RU_AUTO_FOOTER = _RU_FOOTER_TEMPLATE.format(channel="autoanalitic")
 
+
+def subscribe_link(category: str | None = None) -> str:
+    """The Telegram channel a video of this category points to."""
+    return "https://t.me/" + ("autoanalitic" if category == AUTOMOTIVE_CATEGORY else "arxivpaper")
+
 _EN_FOOTER = (
     "\n\nDonats: https://www.patreon.com/c/luxak\n\n"
     "subscribe - https://t.me/arxivpaper\n"

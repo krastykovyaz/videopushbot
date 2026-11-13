@@ -25,7 +25,7 @@ class VKUploader:
 
     def _api(self, method, params):
         params['access_token'] = self.token
-        params['v'] = self.API_VERSION
+        params.setdefault('v', self.API_VERSION)
         resp = requests.post(f"{self.API_URL}/{method}", data=params, timeout=self.API_TIMEOUT).json()
         if 'error' in resp:
             raise Exception(f"VK API error {resp['error']['error_code']}: {resp['error']['error_msg']}")
@@ -67,43 +67,40 @@ class VKUploader:
 
             video_url = f"https://vk.com/video{owner_id_result}_{video_id}"
             logging.info(f"✅ VK: {video_url}")
-            return {'success': True, 'video_id': video_id, 'url': video_url}
+            return {'success': True, 'video_id': video_id, 'owner_id': owner_id_result, 'url': video_url}
 
         except Exception as e:
             logging.error(f"❌ VK: {e}")
             return {'success': False, 'error': str(e)}
 
+    # VK turns a vertical video of under a minute into a clip by itself (type "short_video"),
+    # so a short is uploaded like any video. The clip API (shortVideo.create) is not offered
+    # to the bot's token: "Unknown method" at every API version (checked 2026-11-08).
+    CLIP_CHECKS = 3
+    CLIP_CHECK_DELAY = 10
+
     def upload_short(self, video_path, title, description, owner_id=None):
-        """Publishes a vertical short as a VK clip (shortVideo.create). If VK
-        refuses the clip (method not available for the token, upload error), the
-        same file goes up as a regular video so the short is not lost."""
-        try:
-            logging.info(f"VK: uploading clip '{title}'")
-            params = {'file_size': os.path.getsize(video_path), 'description': description, 'wallpost': 0}
-            if owner_id:
-                params['group_id'] = abs(owner_id)
-            info = self._api('shortVideo.create', params)
-            # Names only, never values: the reply holds a one-time upload address.
-            logging.info(f"VK clip: shortVideo.create answered with fields {sorted(info) if isinstance(info, dict) else type(info).__name__}")
-            if not isinstance(info, dict) or not info.get('upload_url') or info.get('video_id') is None:
-                raise Exception("shortVideo.create returned no upload_url/video_id")
-            with open(video_path, 'rb') as f:
-                resp = requests.post(info['upload_url'], files={'video_file': f}, timeout=self.UPLOAD_TIMEOUT)
-            if resp.status_code != 200:
-                raise Exception(f"clip upload failed: HTTP {resp.status_code}")
-            body = (getattr(resp, "text", "") or "")[:200]
-            logging.info(f"VK clip: upload answered {resp.status_code}: {body}")
-            if '"error"' in body:
-                raise Exception(f"clip upload refused: {body}")
-            owner = info.get('owner_id') or (-abs(owner_id) if owner_id else '')
-            url = f"https://vk.com/clip{owner}_{info['video_id']}"
-            logging.info(f"✅ VK clip: {url}")
-            return {'success': True, 'video_id': info['video_id'], 'url': url, 'kind': 'clip'}
-        except Exception as e:
-            logging.warning(f"VK clip upload failed ({str(e)[:150]}), uploading it as a regular video")
-            result = self.upload_video(video_path, title, description, owner_id=owner_id)
-            result['kind'] = 'video'
+        """Uploads a vertical short and reports what VK made of it:
+        {'success', 'video_id', 'url', 'kind': 'clip' | 'video'}."""
+        result = self.upload_video(video_path, title, description, owner_id=owner_id)
+        result['kind'] = 'video'
+        if not result.get('success'):
             return result
+        owner, video_id = result.get('owner_id'), result.get('video_id')
+        for attempt in range(self.CLIP_CHECKS):          # VK classifies the upload while it processes it
+            try:
+                items = self._api('video.get', {'videos': f"{owner}_{video_id}", 'v': '5.199'}).get('items') or []
+                kind = items[0].get('type') if items else None
+                logging.info(f"VK: uploaded short {owner}_{video_id} is of type {kind!r}")
+                if kind == 'short_video':
+                    result['kind'] = 'clip'
+                    result['url'] = f"https://vk.com/clip{owner}_{video_id}"
+                    break
+            except Exception as e:
+                logging.warning(f"VK: could not check the type of {owner}_{video_id}: {str(e)[:120]}")
+            if attempt < self.CLIP_CHECKS - 1:
+                time.sleep(self.CLIP_CHECK_DELAY)
+        return result
 
     def _upload_cover(self, group_id, image_path):
         upload_info = self._api('photos.getOwnerCoverPhotoUploadServer', {
