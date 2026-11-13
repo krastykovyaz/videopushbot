@@ -45,3 +45,4 @@ processed_videos/
 
 # OS
 .DS_Store
+.standby_heartbeat

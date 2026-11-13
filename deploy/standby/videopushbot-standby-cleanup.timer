@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily housekeeping for the standby bot (started and stopped by videopushbot-failover)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m

@@ -1,0 +1,110 @@
+#!/bin/bash
+# Standby copy of the bot (on horek_ge). It stays stopped while the main server is
+# alive; start it only when the main server is down.
+#
+#   videopushbot-failover status            what the main server last reported, what the standby does
+#   videopushbot-failover login             one-time Telegram login for the standby (asks for the code)
+#   videopushbot-failover start [--force]   take over (refused while the main server's bot is alive)
+#   videopushbot-failover stop              hand back: stop the standby and pack its state for the main server
+#
+# The main server pushes its state, tokens and a heartbeat here every 10 minutes
+# (deploy/standby/sync-to-standby.sh). The standby has its OWN Telegram session:
+# one session file on two machines at once makes Telegram revoke it.
+set -euo pipefail
+
+# Overridable only so the tests can point the script at a sandbox.
+APP=${VPB_APP:-/home/videopushbot/videopushbot}
+INCOMING=${VPB_INCOMING:-/home/videopushbot/incoming}
+FAILBACK_TAR=${VPB_FAILBACK_TAR:-/home/videopushbot/failback-state.tar}
+SVC=videopushbot-standby.service
+TIMER=videopushbot-standby-cleanup.timer
+FORCE_FLAG=${VPB_FORCE_FLAG:-/run/videopushbot-standby.force}
+FRESH_MINUTES=${FRESH_MINUTES:-25}          # heartbeat younger than this = the main bot is alive
+SESSION=$APP/notebooklm_session.session
+
+heartbeat() {          # "<age minutes> <bot state> <commit>" or "none"
+    local f=$INCOMING/.standby_heartbeat ts state commit
+    [ -f "$f" ] || { echo none; return; }
+    read -r ts state commit < "$f" || true
+    echo "$(( ( $(date +%s) - ${ts:-0} ) / 60 )) ${state:-unknown} ${commit:-?}"
+}
+
+main_alive() {         # true if the main server's bot reported itself active recently
+    local hb age state
+    hb=$(heartbeat)
+    [ "$hb" = none ] && return 1
+    read -r age state _ <<< "$hb"
+    [ "$state" = active ] && [ "$age" -lt "$FRESH_MINUTES" ]
+}
+
+need_root() { [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }; }
+
+case "${1:-status}" in
+  status)
+    hb=$(heartbeat)
+    if [ "$hb" = none ]; then
+        echo "main server: no heartbeat received yet"
+    else
+        read -r age state commit <<< "$hb"
+        echo "main server: bot '$state', commit $commit, last heartbeat $age min ago" \
+             "($(main_alive && echo 'ALIVE - do not start the standby' || echo 'not alive'))"
+    fi
+    echo "standby bot: $(systemctl is-active $SVC 2>/dev/null || true) | cleanup timer: $(systemctl is-active $TIMER 2>/dev/null || true)"
+    echo "standby code: $(git -C $APP -c safe.directory=$APP log --oneline -1 2>/dev/null)"
+    echo "telegram session: $([ -f "$SESSION" ] && echo present || echo 'MISSING - run: videopushbot-failover login')"
+    echo "state last synced: $(stat -c %y $INCOMING/processed_arxiv_papers.json 2>/dev/null | cut -c1-19 || echo never)"
+    ;;
+
+  guard)               # ExecStartPre of the service: refuse to run next to a live main bot
+    [ -f "$SESSION" ] || { echo "no Telegram session: run 'videopushbot-failover login' first"; exit 1; }
+    if [ ! -f "$FORCE_FLAG" ] && main_alive; then
+        echo "the main server's bot is alive ($(heartbeat)); standby not started"
+        exit 1
+    fi
+    ;;
+
+  login)
+    need_root
+    [ -f "$SESSION" ] && { echo "a session already exists: $SESSION"; exit 0; }
+    echo "Telegram will send a login code to your Telegram app; type it here."
+    su - videopushbot -c "cd $APP && venv/bin/python /home/videopushbot/standby_login.py"
+    chmod 600 "$SESSION"
+    ;;
+
+  start)
+    need_root
+    [ -f "$SESSION" ] || { echo "no Telegram session yet: run 'videopushbot-failover login' first"; exit 1; }
+    if main_alive && [ "${2:-}" != "--force" ]; then
+        echo "Refused: the main server's bot reported itself active $(heartbeat | cut -d' ' -f1) min ago."
+        echo "If it really is down (or you stopped it), run: videopushbot-failover start --force"
+        exit 1
+    fi
+    [ "${2:-}" = "--force" ] && touch "$FORCE_FLAG"
+    # Newest state, tokens and settings from the main server (dedup lists, daily counts, ...)
+    if [ -d "$INCOMING" ] && ls "$INCOMING"/processed_*.json >/dev/null 2>&1; then
+        rsync -a --exclude .standby_heartbeat --chown=videopushbot:videopushbot --chmod=F600 "$INCOMING"/ "$APP"/
+        echo "state from the main server copied ($(stat -c %y $INCOMING/processed_arxiv_papers.json | cut -c1-16))"
+    fi
+    su - videopushbot -c "cd $APP && git pull -q --ff-only" && echo "code: $(git -C $APP -c safe.directory=$APP log --oneline -1)" \
+        || echo "warning: git pull failed, starting the code that is here"
+    systemctl start $SVC $TIMER
+    sleep 20
+    echo "standby bot: $(systemctl is-active $SVC)"
+    journalctl -u $SVC -n 8 --no-pager | cut -c1-200
+    ;;
+
+  stop)
+    need_root
+    systemctl stop $SVC $TIMER || true
+    rm -f "$FORCE_FLAG"
+    out=$FAILBACK_TAR
+    (cd $APP && tar -cf $out processed_*.json checker_last_run.json daily_publish_count.json \
+        handled_messages.json youtube_token_*.pickle deferred_publishes.json pending_jobs.json 2>/dev/null) || true
+    chmod 600 $out
+    echo "standby stopped. Its state is in $out."
+    echo "Before starting the main bot again, copy it over so nothing is published twice:"
+    echo "  ssh root@<this server> cat $out | ssh <main server> 'tar -xf - -C /home/alex/videopushbot'"
+    ;;
+
+  *) sed -n 2,13p "$0"; exit 1 ;;
+esac

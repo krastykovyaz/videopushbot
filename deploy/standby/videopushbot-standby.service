@@ -1,0 +1,23 @@
+[Unit]
+Description=videopushbot STANDBY copy (start with videopushbot-failover only when the main server is down)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=videopushbot
+WorkingDirectory=/home/videopushbot/videopushbot
+# Refuses to start while the main server's bot reports itself alive, or without a Telegram session.
+ExecStartPre=+/usr/local/sbin/videopushbot-failover guard
+ExecStart=/home/videopushbot/videopushbot/venv/bin/python3 bot.py
+Restart=always
+RestartSec=30
+# This server runs other services: keep the bot (and its ffmpeg) from crowding them out.
+MemoryMax=1500M
+CPUQuota=150%
+Nice=10
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+
+# Deliberately not enabled: it must not start by itself after a reboot.

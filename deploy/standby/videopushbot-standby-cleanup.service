@@ -1,0 +1,10 @@
+[Unit]
+Description=Disk housekeeping for the standby bot (workspace/logs retention only)
+
+[Service]
+Type=oneshot
+User=videopushbot
+WorkingDirectory=/home/videopushbot/videopushbot
+ExecStart=/home/videopushbot/videopushbot/venv/bin/python3 cleanup.py
+# No "docker system prune" here (unlike deploy/notebooklm-cleanup.service): this server
+# runs other projects' containers.
