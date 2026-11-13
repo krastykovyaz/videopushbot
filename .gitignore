@@ -40,6 +40,8 @@ checker_last_run.json
 handled_messages.json
 pending_jobs.json
 published_urls.json
+last_upload.json
+pending_shorts.json
 processed_videos/
 *.tmp
 

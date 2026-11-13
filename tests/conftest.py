@@ -51,6 +51,10 @@ def bot_mod():
     bot.job_source.clear()
     bot.pending_jobs.clear()
     bot.publishing_now.clear()
+    bot.pending_shorts.clear()
+    bot.PENDING_SHORTS_FILE.unlink(missing_ok=True)
+    from common import publish_state
+    publish_state.LAST_UPLOAD_FILE.unlink(missing_ok=True)
     bot.job_category.clear()
     bot.PENDING_JOBS_FILE.unlink(missing_ok=True)
     return bot

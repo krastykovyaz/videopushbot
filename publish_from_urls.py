@@ -32,7 +32,8 @@ from common.gemini_client import GeminiContentGenerator
 from common.metadata import load_script_title_and_points
 from common.pdf_source import download_pdf, is_suitable_pdf_url
 from common.publish_state import (
-    DAILY_VIDEO_CAP, already_published, mark_published, publishes_today, record_publish,
+    DAILY_VIDEO_CAP, MIN_GAP_HOURS, already_published, mark_published, publishes_today, record_publish,
+    record_upload, slot_open,
 )
 from common.vk_uploader import VKUploader
 from common.youtube_uploader import YouTubeUploader
@@ -92,6 +93,15 @@ async def process_url(index: int, url: str, workspace: Path,
                         f"run again tomorrow or use --ignore-cap")
             shutil.rmtree(base_dir, ignore_errors=True)
             return {"url": url, "status": "skipped", "reason": f"daily cap reached for {', '.join(full)}"}
+        dests = [f"youtube:{lang}" for lang in lang_modes]
+        if "ru" in lang_modes and config_ru2.CONFIG["vk"]["channels"].get(category):
+            dests.append(f"vk:{config_ru2.CONFIG['vk']['channels'][category]}")
+        waiting = [d for d in dests if not slot_open(d)]
+        if waiting:                             # same pause between uploads to one channel as the bot
+            log.warning(f"[SKIP] {url} — pause between publications ({MIN_GAP_HOURS:g} h) for {', '.join(waiting)}; "
+                        f"run again later or use --ignore-cap")
+            shutil.rmtree(base_dir, ignore_errors=True)
+            return {"url": url, "status": "skipped", "reason": f"pause between publications for {', '.join(waiting)}"}
     log.info(f"{url}: category='{category}' -> lang_modes={lang_modes}")
 
     result = {"url": url, "status": "processed", "category": category, "langs": {}}
@@ -142,10 +152,14 @@ async def process_url(index: int, url: str, workspace: Path,
                 lang_result["youtube"] = yt.upload_video(
                     str(video_path), title, description,
                     thumbnail_path=str(thumb_path), playlist_id=playlist_id)
+                if (lang_result["youtube"] or {}).get("success"):
+                    record_upload(f"youtube:{lang}")
             if lang == "ru" and vk and vk_owner_id:
                 lang_result["vk"] = vk.upload_video(
                     str(video_path), title, description,
                     owner_id=vk_owner_id, thumbnail_path=str(thumb_path))
+                if (lang_result["vk"] or {}).get("success"):
+                    record_upload(f"vk:{vk_owner_id}")
             uploaded = any((lang_result.get(d) or {}).get("success") for d in ("youtube", "vk"))
             if uploaded:
                 record_publish(lang)                      # the bot sees this when it checks its own cap

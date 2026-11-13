@@ -99,7 +99,7 @@ case "${1:-status}" in
     rm -f "$FORCE_FLAG"
     out=$FAILBACK_TAR
     (cd $APP && tar -cf $out processed_*.json checker_last_run.json daily_publish_count.json \
-        handled_messages.json youtube_token_*.pickle deferred_publishes.json pending_jobs.json 2>/dev/null) || true
+        handled_messages.json last_upload.json youtube_token_*.pickle deferred_publishes.json pending_jobs.json 2>/dev/null) || true
     chmod 600 $out
     echo "standby stopped. Its state is in $out."
     echo "Before starting the main bot again, copy it over so nothing is published twice:"

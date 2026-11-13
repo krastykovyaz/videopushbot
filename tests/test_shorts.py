@@ -307,3 +307,33 @@ def test_clip_description_keeps_the_links_within_vks_limit(bot_mod):
     assert len(cut) <= bot_mod.VK_CLIP_DESCRIPTION_MAX and "…" in cut
     assert vk in cut and "https://t.me/autoanalitic" in cut                 # the links survive, the hook is shortened
     assert "https://t.me/arxivpaper" in bot_mod._short_description("x", [vk], "AI Paper Review")
+
+
+def test_a_short_waits_for_its_communitys_slot_and_survives_the_episode_cleanup(bot_mod, tmp_path, monkeypatch):
+    from common import publish_state
+    job, base, uploader, sent = _setup(bot_mod, tmp_path, monkeypatch)
+    monkeypatch.setattr(bot_mod, "WORKSPACE", tmp_path / "ws")
+    publish_state.record_upload("vk:-5")                                     # the full video went to VK just now
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))
+    assert uploader.calls == [] and len(bot_mod.pending_shorts) == 1
+    queued = Path(bot_mod.pending_shorts[0]["video_path"])
+    assert queued.exists() and queued.parent == tmp_path / "ws" / "shorts_queue"
+    assert "https://vk.com/video-5_1" in bot_mod.pending_shorts[0]["description"]
+    asyncio.run(bot_mod._publish_vk_short(1, job.job_dir, base, "Auto Detail"))   # same job again: not queued twice
+    assert len(bot_mod.pending_shorts) == 1
+
+    asyncio.run(bot_mod._flush_pending_shorts())                              # slot still closed
+    assert uploader.calls == []
+    publish_state.record_upload("vk:-5", when=0)                              # three hours later
+    asyncio.run(bot_mod._flush_pending_shorts())
+    assert len(uploader.calls) == 1 and bot_mod.pending_shorts == [] and not queued.exists()
+    assert bot_mod._publishes_today("vk_short") == 1 and not publish_state.slot_open("vk:-5")
+    assert sent and "clip-5_9" in sent[-1]
+
+
+def test_a_queued_short_whose_file_expired_is_dropped(bot_mod, tmp_path, monkeypatch):
+    job, base, uploader, sent = _setup(bot_mod, tmp_path, monkeypatch)
+    bot_mod.pending_shorts.append({"base_job_id": "x", "chat_id": 1, "owner_id": -5, "video_path": str(tmp_path / "gone.mp4"),
+                                   "title": "t", "description": "d", "seconds": 40, "attempts": 0})
+    asyncio.run(bot_mod._flush_pending_shorts())
+    assert bot_mod.pending_shorts == [] and uploader.calls == []

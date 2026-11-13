@@ -12,6 +12,7 @@ from common import publish_state
 def state(tmp_path, monkeypatch):
     monkeypatch.setattr(publish_state, "DAILY_PUBLISH_COUNT_FILE", tmp_path / "count.json")
     monkeypatch.setattr(publish_state, "PUBLISHED_URLS_FILE", tmp_path / "urls.json")
+    monkeypatch.setattr(publish_state, "LAST_UPLOAD_FILE", tmp_path / "last.json")
     return tmp_path
 
 
@@ -101,10 +102,32 @@ def test_a_successful_upload_is_counted_and_remembered_then_skipped_next_time(cl
     again = _run(cli_mod, gemini, YT(), tmp_path)
     assert again == {"url": "https://a/1.pdf", "status": "skipped", "reason": "already published"}
     assert len(calls["upload"]) == 2                                      # not uploaded a second time
-    assert _run(cli_mod, gemini, YT(), tmp_path, republish=True)["status"] == "processed"
+    held = _run(cli_mod, gemini, YT(), tmp_path, republish=True)                 # same channels, minutes later
+    assert held["status"] == "skipped" and "pause" in held["reason"]
+    assert _run(cli_mod, gemini, YT(), tmp_path, republish=True, ignore_cap=True)["status"] == "processed"
 
 
 def test_a_failed_upload_is_not_counted_or_remembered(cli, tmp_path):
     cli_mod, calls, gemini, YT = cli
     _run(cli_mod, gemini, YT(ok=False), tmp_path)
     assert publish_state.publishes_today("ru") == 0 and not publish_state.already_published("https://a/1.pdf")
+
+
+# ── a pause between two uploads to the same channel ───────────────────────────
+def test_a_channel_slot_closes_for_the_gap_after_an_upload(state, tmp_path, monkeypatch):
+    monkeypatch.setattr(publish_state, "LAST_UPLOAD_FILE", tmp_path / "last.json")
+    monkeypatch.setattr(publish_state, "MIN_GAP_HOURS", 3)
+    assert publish_state.slot_open("youtube:ru")                         # never uploaded: open
+    publish_state.record_upload("youtube:ru", when=1_000_000)
+    assert not publish_state.slot_open("youtube:ru", now=1_000_000 + 2 * 3600)
+    assert publish_state.slot_open("youtube:ru", now=1_000_000 + 3 * 3600)
+    assert publish_state.slot_open("youtube:en", now=1_000_000 + 60)     # another channel is not affected
+    assert publish_state.next_slot("youtube:ru") == 1_000_000 + 3 * 3600
+
+
+def test_the_cli_waits_for_the_channel_slot_too(cli, tmp_path, monkeypatch):
+    cli_mod, calls, gemini, YT = cli
+    publish_state.record_upload("youtube:en")                            # an EN video went out a moment ago
+    res = _run(cli_mod, gemini, YT(), tmp_path)
+    assert res["status"] == "skipped" and "pause" in res["reason"] and calls["pipeline"] == []
+    assert _run(cli_mod, gemini, YT(), tmp_path, ignore_cap=True)["status"] == "processed"

@@ -101,7 +101,9 @@ PROCESSED_JPMORGAN_FILE = Path("processed_jpmorgan_brief.json")
 # protects against bursts (e.g. several auto-sources catching up on a
 # backlog at once after downtime) flooding a channel in a short window.
 # Applies to every source, manual PDFs included.
-from common.publish_state import DAILY_VIDEO_CAP, DAILY_PUBLISH_COUNT_FILE
+from common.publish_state import (
+    DAILY_VIDEO_CAP, DAILY_PUBLISH_COUNT_FILE, MIN_GAP_HOURS, next_slot, record_upload, slot_open,
+)
 
 API_ID       = int(config_ru2._required("API_ID"))
 API_HASH     = os.getenv("API_HASH")
@@ -1141,6 +1143,12 @@ async def _check_jpmorgan_weekly():
 
 
 # ── Публикация (переиспользуется при обычном запуске и при /retry) ──────────
+def _gap_line(platform: str, destination: str) -> str:
+    at = datetime.fromtimestamp(next_slot(destination), timezone.utc).strftime("%H:%M")
+    return (f"⏸ {platform}: пауза между публикациями в один канал ({MIN_GAP_HOURS:g} ч) — "
+            f"опубликую автоматически после {at} UTC")
+
+
 async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, category: str,
                     video_path: Path, thumb_path: Path, vk_only: bool = False, force: bool = False,
                     quiet_unless_uploaded: bool = False):
@@ -1183,6 +1191,7 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
                               # failed attempt must not eat into the daily cap
     deferred = False
     cap_hit = not force and _publishes_today(lang) >= DAILY_VIDEO_CAP
+    yt_dest, vk_dest = f"youtube:{lang}", f"vk:{vk_owner_id}"
 
     if not vk_only:
         if entry["youtube"] and entry["youtube"].get("success"):
@@ -1191,6 +1200,9 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
         elif cap_hit:
             deferred = True
             lines.append(f"⏸ YouTube: дневной лимит ({DAILY_VIDEO_CAP}) на сегодня достигнут — опубликую автоматически позже")
+        elif yt and yt.is_authorized and not force and not slot_open(yt_dest):
+            deferred = True
+            lines.append(_gap_line("YouTube", yt_dest))
         elif yt and yt.is_authorized:
             yt_result = await asyncio.to_thread(
                 yt.upload_video, str(video_path), title, description,
@@ -1198,6 +1210,7 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
             entry["youtube"] = yt_result
             _persist_publish_progress(base_job_id, lang)
             if yt_result.get("success"):
+                record_upload(yt_dest)
                 youtube_url = yt_result["url"]
                 did_new_upload = True
                 lines.append(f"▶️ YouTube: {youtube_url}")
@@ -1214,6 +1227,9 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
         elif cap_hit:
             deferred = True
             lines.append(f"⏸ VK: дневной лимит ({DAILY_VIDEO_CAP}) на сегодня достигнут — опубликую автоматически позже")
+        elif not force and not slot_open(vk_dest):
+            deferred = True
+            lines.append(_gap_line("VK", vk_dest))
         else:
             vk_result = await asyncio.to_thread(
                 vk_uploader.upload_video, str(video_path), title, description,
@@ -1221,6 +1237,7 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
             entry["vk"] = vk_result
             _persist_publish_progress(base_job_id, lang)
             if vk_result.get("success"):
+                record_upload(vk_dest)
                 did_new_upload = True
                 lines.append(f"📹 VK: {vk_result['url']}")
             else:
@@ -1501,17 +1518,77 @@ async def _publish_vk_short(chat_id: int, lang_dir: Path, base_job_id: str, cate
         log.warning(f"VK-шорт {base_job_id}: не удалось сделать видео, пропускаю")
         return
     urls = [entry["vk"]["url"]] + ([entry["youtube"]["url"]] if entry.get("youtube") and entry["youtube"].get("success") else [])
-    description = _short_description(made["title"], urls, category)
-    result = await asyncio.wait_for(asyncio.to_thread(
-        vk_uploader.upload_short, str(made["video_path"]), made["title"], description, owner_id=owner_id),
-        timeout=VK_SHORT_TIMEOUT_SECONDS)
-    entry["short"] = result
-    if result.get("success"):
-        _record_publish("vk_short")
-        kind = "клип" if result.get("kind") == "clip" else "обычное видео (VK не сделал из него клип)"
-        await client.send_message(chat_id, f"🎞 VK-шорт — {kind}, {made['seconds']:.0f} с: {result['url']}")
-    else:
-        log.warning(f"VK-шорт {base_job_id}: загрузка не удалась: {result.get('error')}")
+    # The short is a post to the same community as the full video, so it waits for the
+    # community's next slot. It is rendered now (the episode's files are deleted after
+    # publishing) and kept until then in workspace/shorts_queue/.
+    queue_dir = WORKSPACE / "shorts_queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    kept = queue_dir / f"{base_job_id}.mp4"
+    shutil.move(str(made["video_path"]), kept)
+    pending_shorts.append({
+        "base_job_id": base_job_id, "chat_id": chat_id, "owner_id": owner_id, "video_path": str(kept),
+        "title": made["title"], "description": _short_description(made["title"], urls, category),
+        "seconds": made["seconds"], "attempts": 0,
+    })
+    _save_pending_shorts()
+    entry["short"] = {"queued": True}
+    at = datetime.fromtimestamp(next_slot(f"vk:{owner_id}"), timezone.utc).strftime("%H:%M")
+    log.info(f"VK-шорт {base_job_id}: готов, ждёт окна публикации (после {at} UTC)")
+    await _flush_pending_shorts()                     # goes out at once if the slot is already open
+
+
+PENDING_SHORTS_FILE = Path("pending_shorts.json")
+MAX_SHORT_ATTEMPTS = 5
+
+
+def _load_pending_shorts() -> list:
+    if PENDING_SHORTS_FILE.exists():
+        try:
+            return json.loads(PENDING_SHORTS_FILE.read_text())
+        except Exception as e:
+            log.warning(f"pending_shorts.json: не удалось прочитать ({e}), начинаю с пустого")
+    return []
+
+
+def _save_pending_shorts():
+    _atomic_write(PENDING_SHORTS_FILE, json.dumps(pending_shorts, ensure_ascii=False, indent=2))
+
+
+pending_shorts: list = _load_pending_shorts()
+
+
+async def _flush_pending_shorts():
+    """Posts rendered shorts whose community slot is open (and the daily shorts cap allows)."""
+    for item in list(pending_shorts):
+        dest = f"vk:{item['owner_id']}"
+        label = item["base_job_id"]
+        if not Path(item["video_path"]).exists():
+            pending_shorts.remove(item)
+            _save_pending_shorts()
+            log.warning(f"VK-шорт {label}: файл удалён по сроку хранения, снимаю с очереди")
+            continue
+        if not vk_uploader or not slot_open(dest) or _publishes_today("vk_short") >= VK_SHORTS_DAILY_CAP:
+            continue
+        result = await asyncio.wait_for(asyncio.to_thread(
+            vk_uploader.upload_short, item["video_path"], item["title"], item["description"],
+            owner_id=item["owner_id"]), timeout=VK_SHORT_TIMEOUT_SECONDS)
+        if result.get("success"):
+            record_upload(dest)
+            _record_publish("vk_short")
+            pending_shorts.remove(item)
+            _save_pending_shorts()
+            Path(item["video_path"]).unlink(missing_ok=True)
+            kind = "клип" if result.get("kind") == "clip" else "обычное видео (VK не сделал из него клип)"
+            await client.send_message(item["chat_id"], f"🎞 VK-шорт — {kind}, {item['seconds']:.0f} с: {result['url']}")
+        else:
+            item["attempts"] = item.get("attempts", 0) + 1
+            if item["attempts"] >= MAX_SHORT_ATTEMPTS:
+                pending_shorts.remove(item)
+                Path(item["video_path"]).unlink(missing_ok=True)
+                log.warning(f"VK-шорт {label}: {MAX_SHORT_ATTEMPTS} неудачных попыток, снимаю с очереди")
+            else:
+                log.warning(f"VK-шорт {label}: загрузка не удалась ({result.get('error')}), попробую позже")
+            _save_pending_shorts()
 
 
 async def _flush_one_deferred(entry: dict):
@@ -1593,6 +1670,10 @@ async def _flush_deferred_publishes():
                 await _flush_one_deferred(entry)
             except Exception:
                 log.exception(f"Отложенная публикация {entry['base_job_id']}:{entry['lang']} не удалась")
+        try:
+            await _flush_pending_shorts()
+        except Exception:
+            log.exception("Очередь VK-шортов: проверка не удалась")
 
 
 async def _ensure_joined(channel_username: str):

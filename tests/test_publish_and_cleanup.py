@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -247,3 +248,62 @@ def test_old_channel_posts_replayed_after_downtime_are_skipped(bot_mod, monkeypa
     assert reached == []                                             # too old: not even looked at
     asyncio.run(bot_mod._process_arxiv_channel_post(_channel_event(bot_mod, age_hours=2), "arxivpaper", ["en"]))
     assert reached == ["https://arxiv.org/pdf/2610.00001v1"]        # fresh: goes through the normal checks
+
+
+# ── a pause between two uploads to the same channel ───────────────────────────
+class _YT:
+    is_authorized = True
+    def __init__(self): self.calls = []
+    def upload_video(self, *a, **k):
+        self.calls.append(a[1])
+        return {"success": True, "url": f"https://y/{len(self.calls)}"}
+
+
+def _video(tmp_path, name, lang="en"):
+    d = tmp_path / name / lang
+    d.mkdir(parents=True)
+    (d / "script.json").write_text(json.dumps({"title": name, "key_points": ["a"]}))
+    (d / "output_video.mp4").write_bytes(b"v"); (d / "thumbnail.png").write_bytes(b"t")
+    return d / "output_video.mp4", d / "thumbnail.png"
+
+
+def _quiet(bot_mod, monkeypatch):
+    sent = []
+    async def fake_send(*a, **k): sent.append(a[-1] if len(a) > 1 else "")
+    async def fake_file(chat, path, caption="", **k): sent.append(caption)
+    monkeypatch.setattr(bot_mod.client, "send_message", fake_send)
+    monkeypatch.setattr(bot_mod.client, "send_file", fake_file)
+    return sent
+
+
+def test_the_second_video_for_a_channel_waits_for_the_gap(bot_mod, tmp_path, monkeypatch):
+    sent = _quiet(bot_mod, monkeypatch)
+    yt = _YT()
+    monkeypatch.setattr(bot_mod, "yt_en", yt)
+    monkeypatch.setattr(bot_mod.gemini_en, "generate_description", lambda *a, **k: "d")
+    v1, t1 = _video(tmp_path, "first"); v2, t2 = _video(tmp_path, "second")
+    assert asyncio.run(bot_mod._publish(1, 1, "first", "en", "Other", v1, t1)) is True
+    assert asyncio.run(bot_mod._publish(1, 1, "second", "en", "Other", v2, t2)) is False      # held back
+    assert yt.calls == ["first"]
+    assert "пауза между публикациями" in sent[-1] and "UTC" in sent[-1]
+    # /retry is a deliberate action: it does not wait
+    assert asyncio.run(bot_mod._publish(1, 1, "second", "en", "Other", v2, t2, force=True)) is True
+    assert yt.calls == ["first", "second"]
+
+
+def test_the_retry_loop_publishes_once_the_slot_opens(bot_mod, tmp_path, monkeypatch):
+    from common import publish_state
+    _quiet(bot_mod, monkeypatch)
+    yt = _YT()
+    monkeypatch.setattr(bot_mod, "yt_en", yt)
+    monkeypatch.setattr(bot_mod.gemini_en, "generate_description", lambda *a, **k: "d")
+    monkeypatch.setattr(bot_mod, "_remove_published_content", lambda d: None)
+    v, t = _video(tmp_path, "later")
+    publish_state.record_upload("youtube:en")                                 # something just went out
+    bot_mod._register_deferred(1, 1, "later", "en", "Other", v, t, vk_only=False)
+    entry = bot_mod.deferred_publishes[0]
+    asyncio.run(bot_mod._flush_one_deferred(entry))
+    assert yt.calls == [] and entry in bot_mod.deferred_publishes and entry.get("attempts", 0) == 0   # waiting, not failing
+    publish_state.record_upload("youtube:en", when=0)                         # the gap has passed
+    asyncio.run(bot_mod._flush_one_deferred(entry))
+    assert yt.calls == ["later"] and bot_mod.deferred_publishes == []
