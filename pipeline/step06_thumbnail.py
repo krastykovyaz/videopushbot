@@ -4,7 +4,6 @@
 """
 
 import logging
-import textwrap
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -12,6 +11,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 log = logging.getLogger("step06")
 
 TW, TH = 1280, 720   # размер thumbnail
+TITLE_X = 72
+TITLE_MAX_W = 900                       # the picture starts at 35% of the width; keep the title mostly clear of it
+TITLE_MAX_LINES = 3
+TITLE_SIZES = (96, 84, 72, 62, 54)      # biggest first: the title is shrunk until it fits
 
 # Палитра
 GRAD_LEFT  = (10, 10, 18)
@@ -95,15 +98,17 @@ def _render_thumbnail(title: str, key_points: list, bg_image_path) -> Image.Imag
     draw.text((78, 56), badge_text, font=fonts["badge"], fill=TEXT_WHITE)
 
     # ── Главный заголовок ────────────────────────────────────────────────
-    # Разбить на строки, макс 22 символа в строке для крупного шрифта
-    title_lines = textwrap.wrap(title[:80], width=22)[:3]
+    # Wrapped by pixel width, not by character count (Cyrillic is wider than Latin and the
+    # old 22-character rule ran titles off the right edge and dropped their last words);
+    # the font shrinks until the whole title fits in three lines.
+    title_font, title_lines = fit_title(draw, title, fonts["title_path"])
     title_y = 120
-    line_h = 115
+    line_h = int(title_font.size * 1.2) if hasattr(title_font, "size") else 115
 
     for line in title_lines:
         # Тень
-        draw.text((74, title_y + 3), line, font=fonts["title"], fill=(0, 0, 0, 120))
-        draw.text((72, title_y), line, font=fonts["title"], fill=TEXT_WHITE)
+        draw.text((TITLE_X + 2, title_y + 3), line, font=title_font, fill=(0, 0, 0, 120))
+        draw.text((TITLE_X, title_y), line, font=title_font, fill=TEXT_WHITE)
         title_y += line_h
 
     # ── Ключевые тезисы ───────────────────────────────────────────────────
@@ -116,13 +121,34 @@ def _render_thumbnail(title: str, key_points: list, bg_image_path) -> Image.Imag
             draw.text((dot_x + 9, dot_y + 9), str(i+1),
                       font=fonts["dot"], fill=TEXT_WHITE, anchor="mm")
             # Текст тезиса
-            pt = point[:60] + ("…" if len(point) > 60 else "")
+            from pipeline.step04_frames import _ellipsize
+            pt = _ellipsize(draw, " ".join(point.split()), fonts["point"], TW - 102 - 48)   # by pixels, never off the canvas
             draw.text((102, kp_y + i * 56), pt, font=fonts["point"], fill=TEXT_DIM)
 
     # ── Нижняя полоска ────────────────────────────────────────────────────
     draw.rectangle([0, TH - 8, TW, TH], fill=ACCENT)
 
     return canvas
+
+
+def fit_title(draw, title: str, font_path, max_w: int = TITLE_MAX_W, max_lines: int = TITLE_MAX_LINES):
+    """(font, lines): the largest size at which the whole title fits in `max_lines` lines of
+    at most `max_w` pixels. A title too long even at the smallest size is cut at a word
+    boundary with an ellipsis, never mid-word and never off the canvas."""
+    from pipeline.step04_frames import _wrap_text_pixels
+    title = " ".join(title.split()) or "Untitled"
+    for size in TITLE_SIZES:
+        fnt = ImageFont.truetype(font_path, size) if font_path else _fallback_font(size)
+        lines = _wrap_text_pixels(draw, title, fnt, max_w)
+        if len(lines) <= max_lines:
+            return fnt, lines
+    fnt = ImageFont.truetype(font_path, TITLE_SIZES[-1]) if font_path else _fallback_font(TITLE_SIZES[-1])
+    lines = _wrap_text_pixels(draw, title, fnt, max_w)[:max_lines]
+    last = lines[-1]
+    while last and draw.textbbox((0, 0), last + "…", font=fnt)[2] > max_w:
+        last = last.rsplit(" ", 1)[0] if " " in last else last[:-1]
+    lines[-1] = last.rstrip(" ,.;:—-") + "…"
+    return fnt, lines
 
 
 def _find_best_image(blocks: list[dict]):
@@ -182,6 +208,7 @@ def _load_fonts() -> dict:
             return _fallback_font(size)
 
     return {
+        "title_path": bold,
         "title": load(bold, 96),
         "badge": load(bold, 22),
         "point": load(reg,  30),

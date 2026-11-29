@@ -616,7 +616,8 @@ async def handle_message(event):
             waiting = _retry_deferred_now(lang)
             await event.reply(
                 f"✅ YouTube {lang.upper()} авторизован! Токен сохранён."
-                + (f"\n▶️ Отложенных видео {lang.upper()}: {waiting} — публикую прямо сейчас." if waiting else ""))
+                + (f"\n▶️ Отложенных видео {lang.upper()}: {waiting}. Первое публикуется сейчас, остальные — по очереди: "
+                    f"между публикациями в один канал {MIN_GAP_HOURS:g} ч, новых видео не больше {DAILY_VIDEO_CAP} в день." if waiting else ""))
         except Exception as e:
             await event.reply(f"❌ Не удалось завершить авторизацию: {e}\n\nПопробуй /youtube_auth {lang} заново.")
         return
