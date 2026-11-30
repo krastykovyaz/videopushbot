@@ -23,11 +23,17 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 
+ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly"
+
+
 class YouTubeUploader:
+    # Analytics (read-only) gives watch time and retention per video, which the Data API does not.
+    # It only reaches a token through a new /youtube_auth: cached tokens keep the scopes they have.
     SCOPES = [
         "https://www.googleapis.com/auth/youtube",
         "https://www.googleapis.com/auth/youtube.upload",
         "https://www.googleapis.com/auth/youtube.force-ssl",
+        ANALYTICS_SCOPE,
     ]
 
     def __init__(self, client_secrets_file, token_file,
@@ -39,12 +45,23 @@ class YouTubeUploader:
         self.category_id = category_id
         self.privacy_status = privacy_status
         self.youtube = None
+        self._creds = None
         self._pending_flow = None
         self._authenticate()
 
     @property
     def is_authorized(self) -> bool:
         return self.youtube is not None
+
+    @property
+    def has_analytics(self) -> bool:
+        """True when the saved login was granted the Analytics (watch time) permission."""
+        granted = getattr(self._creds, "granted_scopes", None) or getattr(self._creds, "scopes", None) or []
+        return ANALYTICS_SCOPE in granted
+
+    @property
+    def credentials(self):
+        return self._creds
 
     def _authenticate(self):
         """Loads/refreshes a cached token only — never blocks on interactive auth."""
@@ -69,6 +86,7 @@ class YouTubeUploader:
             self.youtube = None
             return
 
+        self._creds = creds
         self.youtube = build('youtube', 'v3', credentials=creds)
         logging.info("✅ YouTube API ready")
 
@@ -104,9 +122,14 @@ class YouTubeUploader:
         if not self._pending_flow:
             raise RuntimeError("No pending authorization — call start_manual_authorization() first")
         code = self._extract_code(code_or_url)
+        # On Google's consent screen each permission can be unticked. Without this, a login that
+        # lacks one of the requested scopes (say Analytics) would fail with "Scope has changed"
+        # although uploading works; now it is accepted, and has_analytics tells what was granted.
+        os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
         self._pending_flow.fetch_token(code=code)
         creds = self._pending_flow.credentials
         self._save_token(creds)
+        self._creds = creds
         self.youtube = build('youtube', 'v3', credentials=creds)
         self._pending_flow = None
         logging.info(f"✅ YouTube ({self.token_file}): manual authorization complete")

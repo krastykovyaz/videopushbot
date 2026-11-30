@@ -616,6 +616,9 @@ async def handle_message(event):
             waiting = _retry_deferred_now(lang)
             await event.reply(
                 f"✅ YouTube {lang.upper()} авторизован! Токен сохранён."
+                + ("\n📊 Доступ к аналитике (время просмотра): есть." if yt.has_analytics else
+                   "\n📊 Доступа к аналитике (время просмотра) нет — на экране согласия он не был отмечен "
+                   "или в Google Cloud не включён YouTube Analytics API.")
                 + (f"\n▶️ Отложенных видео {lang.upper()}: {waiting}. Первое публикуется сейчас, остальные — по очереди: "
                     f"между публикациями в один канал {MIN_GAP_HOURS:g} ч, новых видео не больше {DAILY_VIDEO_CAP} в день." if waiting else ""))
         except Exception as e:
