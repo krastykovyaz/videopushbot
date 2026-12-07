@@ -553,6 +553,7 @@ async def handle_message(event):
             "/status — позиция в очереди\n"
             "/retry ru | /retry en — повторить генерацию+публикацию языка без дублей\n"
             "/retry vk — повторить только публикацию в VK (без пересборки видео)\n"
+            "/publish_all — показать очередь публикации; /publish_all ok — опубликовать всё сразу\n"
             "/youtube_auth ru | /youtube_auth en — переавторизовать YouTube, если токен истёк "
             "(работает без браузера на сервере)"
         )
@@ -565,6 +566,12 @@ async def handle_message(event):
             await event.reply("✅ Нет активных задач.")
         else:
             await event.reply(f"⏳ Ваша задача в очереди: позиция {pos}")
+        return
+
+    # /publish_all [ok] — вся очередь публикации сейчас, в обход лимита и паузы
+    if event.text and event.text.strip().lower().split()[:1] == ["/publish_all"]:
+        args = event.text.strip().lower().split()[1:]
+        await _handle_publish_all(event, confirmed=args[:1] in (["ok"], ["да"], ["confirm"]))
         return
 
     # /retry ru | en | vk
@@ -1600,8 +1607,11 @@ async def _flush_pending_shorts():
 
 async def _flush_one_deferred(entry: dict):
     label = f"{entry['base_job_id']}:{entry['lang']}"
-    if (entry["base_job_id"], entry["lang"]) in publishing_now:
-        return                                    # on_job_done is uploading this one right now
+    key = (entry["base_job_id"], entry["lang"])
+    if key in publishing_now:
+        return                                    # on_job_done or /publish_all is uploading this one right now
+    if entry not in deferred_publishes:
+        return                                    # published or removed since this pass started
 
     if not Path(entry["video_path"]).exists() or not Path(entry["thumb_path"]).exists():
         # cleanup.py removes working files after RETENTION_DAYS, so there is
@@ -1620,11 +1630,15 @@ async def _flush_one_deferred(entry: dict):
         return
 
     _seed_last_result(entry)
-    held_by_cap = not await _publish(
-        entry["chat_id"], entry["user_id"], entry["base_job_id"], entry["lang"],
-        entry["category"], Path(entry["video_path"]), Path(entry["thumb_path"]),
-        vk_only=entry["vk_only"], quiet_unless_uploaded=True)
-    _sync_deferred_results(entry)
+    publishing_now.add(key)                       # /publish_all must not upload it at the same time
+    try:
+        held_by_cap = not await _publish(
+            entry["chat_id"], entry["user_id"], entry["base_job_id"], entry["lang"],
+            entry["category"], Path(entry["video_path"]), Path(entry["thumb_path"]),
+            vk_only=entry["vk_only"], quiet_unless_uploaded=True)
+        _sync_deferred_results(entry)
+    finally:
+        publishing_now.discard(key)
 
     if _fully_published(entry["base_job_id"], entry["lang"]):
         deferred_publishes.remove(entry)
@@ -1646,6 +1660,90 @@ async def _flush_one_deferred(entry: dict):
         entry["next_try"] = time.time() + min(
             DEFERRED_RETRY_MAX_BACKOFF_SECONDS, DEFERRED_FLUSH_INTERVAL_SECONDS * 2 ** entry["attempts"])
     _save_deferred_publishes()
+
+
+PUBLISH_ALL_SPACING_SECONDS = 30          # a short breath between uploads
+publish_all_running = False
+
+
+def _queued_for_publish() -> list:
+    return [e for e in deferred_publishes if Path(e["video_path"]).exists() and Path(e["thumb_path"]).exists()]
+
+
+def _queue_line(entry: dict) -> str:
+    title, _ = load_script_title_and_points(Path(entry["video_path"]).parent)
+    out = [name for key, name in (("youtube", "YouTube"), ("vk", "VK")) if (entry.get(key) or {}).get("success")]
+    flag = "🇷🇺" if entry["lang"] == "ru" else "🇺🇸"
+    return f"{flag} {title[:70]}" + (f" (уже на {', '.join(out)})" if out else "")
+
+
+async def _handle_publish_all(event, confirmed: bool):
+    """Publishes everything waiting in the publish queue now, ignoring the daily cap and the
+    pause between uploads. Without confirmation it only shows what would go out."""
+    global publish_all_running
+    items = _queued_for_publish()
+    if not items:
+        await event.reply("✅ Очередь публикации пуста.")
+        return
+    if not confirmed:
+        listing = "\n".join(f"{n}. {_queue_line(e)}" for n, e in enumerate(items, 1))
+        await event.reply(
+            f"📋 В очереди {len(items)}:\n{listing}\n\n"
+            f"Публикация всех сразу обойдёт дневной лимит ({DAILY_VIDEO_CAP}) и паузу между постами "
+            f"({MIN_GAP_HOURS:g} ч). Чтобы опубликовать, отправь: /publish_all ok")
+        return
+    if publish_all_running:
+        await event.reply("⏳ Публикация очереди уже идёт.")
+        return
+
+    publish_all_running = True
+    done, left, stopped = 0, [], ""
+    try:
+        await event.reply(f"▶️ Публикую всю очередь: {len(items)} видео.")
+        for n, entry in enumerate(items):
+            key = (entry["base_job_id"], entry["lang"])
+            if entry not in deferred_publishes or key in publishing_now:
+                continue                          # already published or being uploaded by someone else
+            publishing_now.add(key)
+            try:
+                _seed_last_result(entry)
+                await _publish(entry["chat_id"], entry["user_id"], entry["base_job_id"], entry["lang"],
+                               entry["category"], Path(entry["video_path"]), Path(entry["thumb_path"]),
+                               vk_only=entry["vk_only"], force=True)
+                _sync_deferred_results(entry)
+                if _fully_published(entry["base_job_id"], entry["lang"]):
+                    done += 1
+                    _drop_deferred(entry["base_job_id"], entry["lang"])
+                    lang_dir = Path(entry["video_path"]).parent
+                    if job_queue.is_idle():       # the short is heavy: not while a job renders
+                        try:
+                            await _publish_vk_short(entry["chat_id"], lang_dir, entry["base_job_id"], entry["category"])
+                        except Exception:
+                            log.exception(f"VK-шорт {entry['base_job_id']} упал (основное видео не затронуто)")
+                    _remove_published_content(lang_dir)
+                else:
+                    _save_deferred_publishes()    # stays queued; the retry loop keeps trying
+                    left.append(_queue_line(entry))
+                    error = str(((last_result.get(f"{key[0]}:{key[1]}") or {}).get("youtube") or {}).get("error", ""))
+                    if "quota" in error.lower() or "uploadlimit" in error.lower():
+                        stopped = "YouTube больше не принимает загрузки сегодня (квота)"
+                        break
+            except Exception:
+                log.exception(f"/publish_all: {key[0]}:{key[1]} не опубликовано")
+                left.append(_queue_line(entry))
+            finally:
+                publishing_now.discard(key)
+            if n < len(items) - 1:
+                await asyncio.sleep(PUBLISH_ALL_SPACING_SECONDS)
+    finally:
+        publish_all_running = False
+
+    summary = f"🏁 Опубликовано полностью: {done} из {len(items)}."
+    if stopped:
+        summary += f"\n⛔ Остановлено: {stopped}. Остальные остались в очереди."
+    elif left:
+        summary += "\n⚠️ Не до конца (остались в очереди, повторю автоматически):\n" + "\n".join(left)
+    await event.reply(summary)
 
 
 def _retry_deferred_now(lang: str) -> int:
