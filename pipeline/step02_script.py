@@ -14,6 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from common import gemini_models
+from pipeline.speakers import normalize_speakers
 
 load_dotenv()
 log = logging.getLogger("step02")
@@ -217,6 +218,7 @@ async def generate_script(blocks: list[dict], job_dir: Path, lang: str = "ru") -
     # RU: ~125 слов/мин → 7 мин ≈ 900 слов
     max_w = 1050 if lang == "en" else 900
     script = _trim_script(script, max_words=max_w)
+    normalize_speakers(script)
 
     # Привязать реальные пути изображений к сегментам
     flat_images = [img for b in blocks for img in b["images"]]

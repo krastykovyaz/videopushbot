@@ -20,6 +20,7 @@ from pathlib import Path
 from pydub import AudioSegment
 
 from pipeline import gemini_tts
+from pipeline.speakers import normalize_speakers
 
 log = logging.getLogger("step03")
 
@@ -76,6 +77,7 @@ def generate_tts(script: dict, job_dir: Path, lang: str = "ru") -> list[dict]:
     audio_dir = job_dir / "audio"
     audio_dir.mkdir(exist_ok=True)
 
+    normalize_speakers(script)           # also covers a script.json written before this check existed
     segments = script.get("segments", [])
     timeline = []
     combined = AudioSegment.empty()

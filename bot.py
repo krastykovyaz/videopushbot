@@ -449,6 +449,7 @@ job_category: dict[str, str] = {}      # base_job_id (timestamp) → classified 
 job_channel_description: dict[str, str] = {}
 last_pdf: dict[int, tuple] = {}        # user_id → (pdf_path, job_dir, category) of the MOST RECENT PDF, for /retry
 last_base_job_id: dict[int, str] = {}  # user_id → base_job_id of the MOST RECENT PDF, for /retry
+last_web_source: dict[int, tuple] = {}  # user_id → (source dict, category) of the MOST RECENT web-page job, for /retry
 # f"{base_job_id}:{lang}" → {video_path, thumb_path, title, description, category, youtube, vk}
 # Keyed per-PDF (not just per-user!) so results from different PDFs sent by the same
 # user never get mixed up — e.g. video #2's YouTube upload getting skipped because
@@ -957,6 +958,9 @@ async def _enqueue_langs_webpage(chat_id: int, user_id: int, blocks: list, job_d
 async def _enqueue_tracked_webpage(job_id: str, blocks: list, job_dir: Path, langs: list):
     """Queues a webpage job; if queuing itself fails, the source item must not
     stay marked "in flight" forever."""
+    source = job_source.get(job_id)
+    if source and source.get("url"):
+        last_web_source[OWNER_ID] = (dict(source), job_category.get(job_id))   # for /retry
     try:
         await _enqueue_langs_webpage(OWNER_ID, OWNER_ID, blocks, job_dir, langs)
     except Exception:
@@ -1283,6 +1287,33 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
     return not deferred
 
 
+async def _retry_webpage(event, user_id: int, lang: str):
+    """/retry for the last web-page job (daily auto story, CoinDesk, quarterly digest): the page
+    is downloaded again and only the asked language is rendered. A job that ran from a PDF has
+    its file kept; a web page has nothing on disk to re-render from."""
+    source, category = last_web_source[user_id]
+    if lang == "en" and category == AUTOMOTIVE_CATEGORY:
+        await event.reply("⚠️ Это сюжет «Auto Detail» — он выходит только на русском.")
+        return
+    url = source["url"]
+    job_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    job_dir = WORKSPACE / str(OWNER_ID) / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    await event.reply(f"🔁 [{lang.upper()}] Скачиваю страницу заново и начинаю обработку: {url}")
+    try:
+        blocks = await asyncio.to_thread(extract_webpage, url, job_dir)
+    except Exception as e:
+        await event.reply(f"❌ Не удалось скачать {url}: {e}")
+        return
+    if category:
+        job_category[job_id] = category
+    last_base_job_id[user_id] = job_id
+    item, _ = _source_item_and_commit(source)
+    if item not in in_flight_items:           # the other language may still be rendering under it
+        _track_source(job_id, source)
+    await _enqueue_tracked_webpage(job_id, blocks, job_dir, [lang])
+
+
 async def _handle_retry(event, user_id: int, target: str):
     base_job_id = last_base_job_id.get(user_id)  # most recently received PDF's job
 
@@ -1304,6 +1335,9 @@ async def _handle_retry(event, user_id: int, target: str):
                         entry["video_path"], entry["thumb_path"], force=True)
         return
 
+    if user_id not in last_pdf and user_id in last_web_source:
+        await _retry_webpage(event, user_id, lang)
+        return
     if user_id not in last_pdf:
         await event.reply("⚠️ Нет сохранённого PDF для повтора. Отправь файл заново.")
         return
