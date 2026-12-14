@@ -26,6 +26,8 @@ class Job:
     # shape as step01_extract.extract_pdf()'s return value. Used for
     # non-PDF sources (e.g. web articles via common/webpage_extract.py).
     pre_extracted_blocks: list = field(default=None)
+    # True: not a full episode but a vertical story of at most 45 s (pipeline/stories.py).
+    story: bool = False
 
 
 class JobQueue:
@@ -138,6 +140,9 @@ async def run_pipeline(job: Job) -> tuple[Path, Path]:
     except Exception as e:
         log.warning(f"графики пропущены: {e}")
 
+    if job.story:
+        return await _run_story(job, blocks)
+
     # Шаг 2 — Скрипт
     await p(cid, "⏳ Шаг 2/6 — генерирую скрипт диалога (LLM)...")
     script = await generate_script(blocks, d, lang=job.lang)
@@ -176,4 +181,19 @@ async def run_pipeline(job: Job) -> tuple[Path, Path]:
     thumb_path = await asyncio.to_thread(make_thumbnail, script, blocks, d)
     await p(cid, "✅ Шаг 6/6 — превью готово!")
 
+    return video_path, thumb_path
+
+
+async def _run_story(job: Job, blocks: list) -> tuple[Path, Path]:
+    """Vertical story of at most 45 s instead of the full episode: script, voice, frames and video
+    in one go (pipeline/stories.py), then the usual thumbnail."""
+    from pipeline.stories import make_story, STORY_MAX_SECONDS
+    from pipeline.step06_thumbnail import make_thumbnail
+
+    p, cid, d = job.progress_fn, job.chat_id, job.job_dir
+    await p(cid, f"⏳ История до {STORY_MAX_SECONDS:.0f} с: пишу, озвучиваю и собираю вертикальное видео...")
+    video_path, script, seconds = await asyncio.to_thread(make_story, blocks, d)
+    size_mb = video_path.stat().st_size / 1024 / 1024
+    await p(cid, f"✅ История готова: {seconds:.0f} с, {size_mb:.0f} МБ")
+    thumb_path = await asyncio.to_thread(make_thumbnail, script, blocks, d)
     return video_path, thumb_path

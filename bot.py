@@ -26,6 +26,7 @@ import config_ru2
 from common.gemini_client import GeminiContentGenerator, append_footer, subscribe_link
 from common.metadata import load_script_title_and_points
 from common.patreon_post import format_patreon_post
+from common.story_mode import is_story
 from common.djvu import DjvuError, djvu_to_pdf
 from common.ebook import (
     EbookError, article_to_pdf, ebook_articles, ebook_kind, ebook_to_pdf, is_collection, pick_articles,
@@ -915,6 +916,7 @@ async def _enqueue_langs(chat_id: int, user_id: int, pdf_path: Path, job_dir: Pa
             job_dir=lang_dir,
             lang=lang,
             progress_fn=make_progress_tracker(chat_id),
+            story=is_story(lang, job_category.get(job_dir.name)),
         )
         job_langs_left[job_dir.name] = job_langs_left.get(job_dir.name, 0) + 1
         _remember_job(job, webpage=False)
@@ -949,6 +951,7 @@ async def _enqueue_langs_webpage(chat_id: int, user_id: int, blocks: list, job_d
             lang=lang,
             progress_fn=make_progress_tracker(chat_id),
             pre_extracted_blocks=blocks,
+            story=is_story(lang, job_category.get(job_dir.name)),
         )
         job_langs_left[job_dir.name] = job_langs_left.get(job_dir.name, 0) + 1
         _remember_job(job, webpage=True)
@@ -1222,9 +1225,11 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
             deferred = True
             lines.append(_gap_line("YouTube", yt_dest))
         elif yt and yt.is_authorized:
+            story = is_story(lang, category)      # a Short: YouTube ignores a custom thumbnail there
             yt_result = await asyncio.to_thread(
-                yt.upload_video, str(video_path), title, description,
-                thumbnail_path=str(thumb_path), playlist_id=playlist_id)
+                yt.upload_video, str(video_path), title,
+                description + ("\n\n#Shorts" if story and "#Shorts" not in description else ""),
+                thumbnail_path=None if story else str(thumb_path), playlist_id=playlist_id)
             entry["youtube"] = yt_result
             _persist_publish_progress(base_job_id, lang)
             if yt_result.get("success"):
@@ -1860,7 +1865,8 @@ async def _restore_pending_jobs() -> tuple[int, int]:
                 _track_source(base, entry["source"])
             job = Job(job_id=entry["job_id"], user_id=entry["user_id"], chat_id=entry["chat_id"],
                       pdf_path=Path(entry["pdf_path"]), job_dir=lang_dir, lang=entry["lang"],
-                      progress_fn=make_progress_tracker(entry["chat_id"]), pre_extracted_blocks=blocks)
+                      progress_fn=make_progress_tracker(entry["chat_id"]), pre_extracted_blocks=blocks,
+                      story=is_story(entry["lang"], entry.get("category")))
             job_langs_left[base] = job_langs_left.get(base, 0) + 1
             _remember_job(job, webpage=bool(entry.get("webpage")), starts=entry.get("starts", 0))
             await job_queue.enqueue(job)

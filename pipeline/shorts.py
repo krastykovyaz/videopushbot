@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 
 from common import gemini_models
 from pipeline import step04_frames as s4
+from pipeline.speakers import normalize_speaker
 from pipeline.step03_tts import generate_tts
 from pipeline.step05_video import build_video
 
@@ -86,7 +87,8 @@ EPISODE TEXT:
 
 
 # ── Script ───────────────────────────────────────────────────────────────────
-def parse_short_script(text: str, lang: str = "ru") -> dict | None:
+def parse_short_script(text: str, lang: str = "ru", *, min_words: int = MIN_WORDS, max_words: int = MAX_WORDS,
+                       min_segments: int = MIN_SEGMENTS, max_segments: int = MAX_SEGMENTS) -> dict | None:
     """Validated teaser script, or None when the model's answer is unusable."""
     try:
         data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip()))
@@ -95,22 +97,24 @@ def parse_short_script(text: str, lang: str = "ru") -> dict | None:
     if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
         return None
     segments = []
+    previous = None
     for n, seg in enumerate(data["segments"]):
         if not isinstance(seg, dict):
             return None
-        speaker = str(seg.get("speaker", "")).lower().replace(" ", "")
-        speaker = "host1" if speaker in ("host1", "ведущий1") else "host2" if speaker in ("host2", "ведущий2") else \
-            ("host1" if n % 2 == 0 else "host2")
+        speaker = normalize_speaker(seg.get("speaker"), previous)
+        previous = speaker
         body = " ".join(str(seg.get("text") or "").split())
         if not body:
             return None
         segments.append({"id": n + 1, "speaker": speaker, "text": body})
     words = sum(len(s["text"].split()) for s in segments)
-    if not MIN_SEGMENTS <= len(segments) <= MAX_SEGMENTS or not MIN_WORDS <= words <= MAX_WORDS:
+    if not min_segments <= len(segments) <= max_segments or not min_words <= words <= max_words:
         log.warning(f"teaser script rejected: {len(segments)} lines, {words} words")
         return None
     title = " ".join(str(data.get("title") or "").split())[:60]
-    return {"title": title, "segments": segments, "key_points": []}
+    points = data.get("key_points")
+    key_points = [" ".join(str(p).split())[:90] for p in points[:3] if str(p).strip()] if isinstance(points, list) else []
+    return {"title": title, "segments": segments, "key_points": key_points}
 
 
 def generate_short_script(long_script: dict, lang: str = "ru") -> dict | None:
@@ -229,14 +233,14 @@ def _compose(visual: Image.Image, title: str, speaker: str, label: str, lines: l
     return canvas
 
 
-def build_short_frames(script: dict, timeline: list[dict], job_dir: Path, lang: str = "ru") -> Path:
+def build_short_frames(script: dict, timeline: list[dict], job_dir: Path, lang: str = "ru", cta: str | None = None) -> Path:
     """Writes PNG frames and sets timeline[i]["frames"] = [{"path", "duration_ms"}]."""
     frames_dir = job_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     fonts = _fonts()
     measure = s4._measure()
     title = " ".join(script.get("title", "").split())
-    cta = CTA_TEXT.get(lang, CTA_TEXT["en"])
+    cta = cta or CTA_TEXT.get(lang, CTA_TEXT["en"])
     labels = LABELS.get(lang, LABELS["en"])
     total_ms = max((e.get("end_ms", 0) for e in timeline), default=0)
     cameras: dict[str, s4._Camera] = {}
