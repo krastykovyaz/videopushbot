@@ -26,6 +26,7 @@ import config_ru2
 from common.gemini_client import GeminiContentGenerator, append_footer, subscribe_link
 from common.metadata import load_script_title_and_points
 from common.patreon_post import format_patreon_post
+from common import rutube_outbox
 from common.story_mode import is_story
 from common.djvu import DjvuError, djvu_to_pdf
 from common.ebook import (
@@ -1193,6 +1194,11 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
             entry["description"] = await asyncio.to_thread(gemini.generate_description, title, key_points, lang=lang, category=category)
         entry["title"] = title
     title, description = entry["title"], entry["description"]
+    if lang == "ru":          # RuTube has no upload API: keep a copy for the browser upload
+        try:
+            rutube_outbox.add(WORKSPACE, base_job_id, video_path, title, description, category)
+        except Exception as e:
+            log.warning(f"RuTube outbox {base_job_id}: {e}")
 
     if lang == "ru":
         yt = yt_ru

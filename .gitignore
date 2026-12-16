@@ -42,6 +42,7 @@ pending_jobs.json
 published_urls.json
 last_upload.json
 pending_shorts.json
+rutube_done.json
 processed_videos/
 *.tmp
 
