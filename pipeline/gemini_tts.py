@@ -26,6 +26,11 @@ from pydub import AudioSegment
 from common import gemini_models
 from pydub.silence import detect_leading_silence, detect_silence
 
+try:                                   # needs numpy; without it the lines are simply left as they are
+    from pipeline import noise_tail
+except ImportError:
+    noise_tail = None
+
 log = logging.getLogger("gemini_tts")
 
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -142,6 +147,16 @@ def _trim(piece: AudioSegment, keep_ms: int = 120) -> AudioSegment:
     return piece[lead:len(piece) - tail] if len(piece) - lead - tail > 200 else piece
 
 
+def _denoise(piece: AudioSegment) -> AudioSegment:
+    """Gemini TTS sometimes ends a line with 0.1-0.2 s of white noise: cut it off (pipeline/noise_tail.py)."""
+    if noise_tail is None:
+        return piece
+    piece, removed = noise_tail.clean_segment(piece)
+    if removed:
+        log.info(f"Gemini TTS: cut {removed * 1000:.0f} ms of noise from the end of a line")
+    return piece
+
+
 def split_dialogue(audio: AudioSegment, texts: list[str]) -> list[AudioSegment] | None:
     """Cuts one chunk's audio back into per-line pieces. Boundaries are
     estimated from each line's share of the text, then snapped to the nearest
@@ -154,7 +169,7 @@ def split_dialogue(audio: AudioSegment, texts: list[str]) -> list[AudioSegment] 
     if not 25 <= ms_per_char <= 200:          # model skipped or padded text
         return None
     if n == 1:
-        return [_trim(audio)]
+        return [_trim(_denoise(audio))]
 
     thresh = audio.dBFS - 16 if audio.dBFS != float("-inf") else -50
     pauses = [(s + e) / 2 for s, e in detect_silence(audio, min_silence_len=180, silence_thresh=thresh)
@@ -176,7 +191,7 @@ def split_dialogue(audio: AudioSegment, texts: list[str]) -> list[AudioSegment] 
         expected = c * ms_per_char
         if abs(len(piece) - expected) > max(1500.0, 0.6 * expected):
             return None
-    return [_trim(p) for p in pieces]
+    return [_trim(_denoise(p)) for p in pieces]
 
 
 def synthesize_chunk(lines: list[tuple[str, str]], lang: str) -> list[AudioSegment | None] | None:

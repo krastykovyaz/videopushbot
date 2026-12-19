@@ -21,6 +21,7 @@ edge-tts>=7.3.1              # older releases get HTTP 403 from the Edge endpoin
 
 # Аудио
 pydub>=0.25.1
+numpy>=1.26
 # ffmpeg нужен системно: apt install ffmpeg / brew install ffmpeg
 
 # Изображения
