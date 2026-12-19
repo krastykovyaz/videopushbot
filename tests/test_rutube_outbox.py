@@ -74,3 +74,30 @@ def test_the_compressed_copy_stays_under_the_browser_limit():
         kbps = fetch.video_kbps(seconds)
         assert (kbps + fetch.AUDIO_KBPS) * 1000 * seconds / 8 < 10_000_000
     assert fetch.video_kbps(1800) < fetch.MIN_VIDEO_KBPS          # half an hour: skipped, not mangled
+
+
+def _fetch():
+    spec = importlib.util.spec_from_file_location("fetch", Path(__file__).parent.parent / "deploy/rutube/fetch.py")
+    fetch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fetch)
+    return fetch
+
+
+def test_an_encoder_that_overshoots_is_retried_until_the_file_fits(tmp_path, monkeypatch):
+    fetch = _fetch()
+    target, rates = tmp_path / "upload.mp4", []
+
+    def ffmpeg(cmd, **_):
+        if "copy" in cmd:
+            size = fetch.TARGET_BYTES + 1
+        elif "2" in cmd:
+            rates.append(int(cmd[cmd.index("-b:v") + 1][:-1]))
+            size = fetch.TARGET_BYTES * 12 // 10 if len(rates) == 1 else fetch.TARGET_BYTES - 1
+        else:
+            return
+        with open(target, "wb") as f:
+            f.truncate(size)
+
+    monkeypatch.setattr(fetch.subprocess, "run", ffmpeg)
+    fetch.compress(tmp_path / "in.mp4", target, 300)
+    assert len(rates) == 2 and rates[1] < rates[0] and target.stat().st_size <= fetch.TARGET_BYTES

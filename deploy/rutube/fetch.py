@@ -36,12 +36,27 @@ def video_kbps(seconds: float) -> int:
 
 
 def compress(source: Path, target: Path, kbps: int):
+    """Makes target no bigger than TARGET_BYTES, or raises ValueError."""
+    finish = ["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-movflags", "+faststart", str(target)]
+    head = ["ffmpeg", "-v", "error", "-y", "-i", str(source)]
+    # Slide videos often have a tiny picture stream: shrinking only the sound may be enough,
+    # and re-encoding such a picture can even make the file bigger.
+    subprocess.run(head + ["-c:v", "copy"] + finish, check=True, timeout=900)
+    if target.stat().st_size <= TARGET_BYTES:
+        return
     with tempfile.TemporaryDirectory() as tmp:
-        common = ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vf", "scale=1280:720",
-                  "-c:v", "libx264", "-preset", "slow", "-b:v", f"{kbps}k", "-passlogfile", f"{tmp}/pass"]
-        subprocess.run(common + ["-pass", "1", "-an", "-f", "null", "/dev/null"], check=True, timeout=900)
-        subprocess.run(common + ["-pass", "2", "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k",
-                                 "-movflags", "+faststart", str(target)], check=True, timeout=900)
+        for _ in range(3):
+            common = head + ["-vf", "scale=1280:720", "-c:v", "libx264", "-preset", "slow",
+                             "-b:v", f"{kbps}k", "-passlogfile", f"{tmp}/pass"]
+            subprocess.run(common + ["-pass", "1", "-an", "-f", "null", "/dev/null"], check=True, timeout=900)
+            subprocess.run(common + ["-pass", "2"] + finish, check=True, timeout=900)
+            size = target.stat().st_size
+            if size <= TARGET_BYTES:
+                return
+            kbps = int(kbps * TARGET_BYTES / size * 0.95)       # the encoder overshot: aim lower
+            if kbps < MIN_VIDEO_KBPS:
+                break
+    raise ValueError("cannot make it fit under the 10 MB upload limit")
 
 
 def get() -> dict:
