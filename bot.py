@@ -76,6 +76,9 @@ COINDESK_NEWSLETTERS = [
 COINDESK_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 PROCESSED_COINDESK_FILE = Path("processed_coindesk_articles.json")
 
+# Besides the group's video section, every RU video is also posted on the wall of its group.
+VK_WALL_POSTS_ENABLED = os.getenv("VK_WALL_POSTS", "1") != "0"
+
 # Daily RU auto-news pick: one story a day, chosen by Gemini from fresh
 # candidates across za rulem / kolesa.ru / autonews.ru. RU-only, always
 # routed to Auto Detail (matches the existing automotive routing rule).
@@ -1272,6 +1275,20 @@ async def _publish(chat_id: int, user_id: int, base_job_id: str, lang: str, cate
             else:
                 lines.append(f"⚠️ VK: {vk_result.get('error')} — повторю автоматически")
 
+    if (VK_WALL_POSTS_ENABLED and lang == "ru" and vk_uploader and vk_owner_id
+            and entry["vk"] and entry["vk"].get("success") and entry.get("vk_wall") is None):
+        try:                      # one attempt per video: a wall post is a bonus and never blocks publishing
+            wall = await asyncio.to_thread(
+                vk_uploader.post_to_wall, vk_owner_id, entry["vk"]["owner_id"], entry["vk"]["video_id"],
+                f"{title}\n\n{description}")
+        except Exception as e:
+            wall = {"success": False, "error": f"{type(e).__name__}: {e}"}
+        entry["vk_wall"] = wall
+        _persist_publish_progress(base_job_id, lang)
+        lines.append(f"🧱 Стена VK: {wall['url']}" if wall.get("success")
+                     else f"⚠️ Стена VK: {wall.get('error')} (видео в группе есть, пост на стене не создан)")
+        did_new_upload = did_new_upload or bool(wall.get("success"))
+
     if did_new_upload and not entry.get("counted"):
         entry["counted"] = True
         _record_publish(lang)
@@ -1373,6 +1390,8 @@ def _sync_deferred_results(entry: dict):
     for dest in ("youtube", "vk"):
         if res.get(dest) and res[dest].get("success"):
             entry[dest] = res[dest]
+    if res.get("vk_wall") is not None:          # success or failure: one attempt per video
+        entry["vk_wall"] = res["vk_wall"]
 
 
 def _seed_last_result(entry: dict):
@@ -1384,6 +1403,8 @@ def _seed_last_result(entry: dict):
         if entry.get(dest) and not res.get(dest):
             res[dest] = entry[dest]
             res["counted"] = True
+    if entry.get("vk_wall") is not None and res.get("vk_wall") is None:
+        res["vk_wall"] = entry["vk_wall"]
 
 
 # (base_job_id, lang) of videos on_job_done is publishing right now: the retry loop

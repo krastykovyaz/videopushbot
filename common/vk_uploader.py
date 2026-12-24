@@ -73,6 +73,26 @@ class VKUploader:
             logging.error(f"❌ VK: {e}")
             return {'success': False, 'error': str(e)}
 
+    def post_to_wall(self, group_owner_id, video_owner_id, video_id, message):
+        """Posts an uploaded video on the wall of its group, as the group itself.
+        group_owner_id is the negative group id; needs a token with the "wall" right of a group admin.
+        Returns {'success', 'post_id', 'url'} or {'success': False, 'error'}."""
+        params = {'owner_id': group_owner_id, 'from_group': 1, 'message': message[:16000],
+                  'attachments': f"video{video_owner_id}_{video_id}"}
+        for attempt in range(2):
+            try:
+                post_id = self._api('wall.post', dict(params))['post_id']
+                url = f"https://vk.com/wall{group_owner_id}_{post_id}"
+                logging.info(f"✅ VK wall: {url}")
+                return {'success': True, 'post_id': post_id, 'url': url}
+            except Exception as e:
+                too_busy = any(f"error {code}:" in str(e) for code in (1, 6, 9, 10))   # try once more
+                if attempt == 0 and too_busy:
+                    time.sleep(3)
+                    continue
+                logging.error(f"❌ VK wall: {e}")
+                return {'success': False, 'error': str(e)}
+
     # VK turns a vertical video of under a minute into a clip by itself (type "short_video"),
     # so a short is uploaded like any video. The clip API (shortVideo.create) is not offered
     # to the bot's token: "Unknown method" at every API version (checked 2026-11-08).
